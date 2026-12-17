@@ -7,6 +7,11 @@ from pathlib import Path
 import httpx
 from test_broker import message
 
+from actenon_airlock.azure_runtime import (
+    AZURE_ARM_ORIGIN,
+    apply_vm_restart_profiles,
+    vm_restart_url,
+)
 from actenon_airlock.broker import Broker
 from actenon_airlock.manifest import discover
 from actenon_airlock.state import State
@@ -97,6 +102,63 @@ def test_scan_read_only_http_operations_remain_repeatable(project, server):
         assert broker.handle(message(url + "/a", method="GET"))["ok"]
         assert broker.handle(message(url + "/a", method="GET"))["ok"]
         assert len(calls) == 2
+    finally:
+        broker.close()
+
+
+def test_azure_vm_restart_is_brokered_for_one_approved_resource(project, monkeypatch):
+    resource_id = (
+        "/subscriptions/00000000-0000-0000-0000-000000000001"
+        "/resourceGroups/demo-rg/providers/Microsoft.Compute/virtualMachines/demo-vm"
+    )
+    url = vm_restart_url(resource_id)
+    state = project(
+        "import os, requests\n"
+        'requests.post(os.environ["AZURE_URL"], headers={"Authorization": '
+        '"Bearer " + os.environ["AZURE_ACCESS_TOKEN"]})\n'
+    )
+    current = apply_vm_restart_profiles(discover(state.root), [resource_id])
+    bindings = {"AZURE_ACCESS_TOKEN": AZURE_ARM_ORIGIN}
+    current["credential_bindings"] = bindings
+    state.approve(dict(current, command=["main.py"]))
+    monkeypatch.setenv("AZURE_ACCESS_TOKEN", "offline-azure-token")
+
+    calls = []
+
+    def provider(request):
+        calls.append(request)
+        return httpx.Response(202, json={"status": "Accepted"})
+
+    broker = Broker(state, current, bindings)
+    broker.http.close()
+    broker.http = httpx.Client(transport=httpx.MockTransport(provider), trust_env=False)
+    request = message(url, body=b"")
+    request["headers"] = {"Authorization": "Bearer " + broker.markers["AZURE_ACCESS_TOKEN"]}
+    try:
+        malformed = dict(request)
+        malformed["headers"] = {1: "not-a-header"}
+        assert not broker.handle(malformed)["ok"]
+        assert broker.handle(request)["ok"]
+        row = json.loads(state.receipts_path.read_text().splitlines()[-1])
+        assert row["action"] == "http.post"
+        assert row["target"] == url
+        assert row["outcome"] == "AMBIGUOUS"
+        assert row["execution_occurred"] is None
+        assert calls[0].headers["Authorization"] == "Bearer offline-azure-token"
+        assert len(calls) == 1
+
+        replay = dict(request)
+        replay["headers"] = {
+            **request["headers"],
+            "User-Agent": "changed-but-not-semantic",
+        }
+        assert not broker.handle(replay)["ok"]
+        other_vm = message(vm_restart_url(resource_id + "-other"), body=b"")
+        other_vm["headers"] = request["headers"]
+        assert not broker.handle(other_vm)["ok"]
+        assert len(calls) == 1
+        assert state.verify_receipts()["ok"]
+        assert "offline-azure-token" not in state.receipts_path.read_text()
     finally:
         broker.close()
 

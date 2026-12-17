@@ -21,6 +21,7 @@ from pathlib import Path
 
 from actenon_scan.authority import ResourceState, classify_http, normalise_path, sdk
 
+from .azure_runtime import AZURE_IGNORED_HEADERS, vm_restart_candidate
 from .common import AirlockError, digest, origin, power, validate_url
 
 PROCESS_TRANSPORT = "local-process"
@@ -74,6 +75,8 @@ FS_DELETE = frozenset(
 PROCESS_OPERATIONS = frozenset(
     {"subprocess.Popen", "os.system", "os.exec", "os.spawn", "os.posix_spawn"}
 )
+AZURE_CLI_NAMES = frozenset({"az", "az.cmd", "az.exe"})
+AZURE_CLI_BLOCKED = "Direct Azure CLI execution is blocked; use the brokered Azure VM restart profile where applicable"
 
 
 @dataclass(frozen=True)
@@ -91,6 +94,7 @@ class Context:
     root: Path
     home: Path
     search_path: str
+    azure_vm_restarts: tuple[str, ...] = ()
 
 
 class Adapter:
@@ -162,6 +166,28 @@ class HttpAdapter(Adapter):
     def classify(self, message, context):
         method = message["method"].upper()
         url = validate_url(message["url"])
+        azure_power = vm_restart_candidate(method, url, context.azure_vm_restarts)
+        if azure_power is not None:
+            headers = message.get("headers", {})
+            if not isinstance(headers, dict) or any(
+                not isinstance(name, str) or name.casefold() not in AZURE_IGNORED_HEADERS
+                for name in headers
+            ):
+                raise AirlockError("Azure VM restart request contains unsupported headers")
+            if not any(name.casefold() == "authorization" for name in headers):
+                raise AirlockError("Azure VM restart requires a broker-bound authorization header")
+            if message.get("body", ""):
+                raise AirlockError("Azure VM restart request body must be empty")
+            return Effect(
+                (azure_power,),
+                url,
+                {"method": method, "azure_vm_restart": True, "request_url": url},
+                {
+                    "method": method,
+                    "azure_resource_id": azure_power["resource"],
+                    "authority_target": azure_power["resource"],
+                },
+            )
         return Effect(http_candidates(method, url), url, {"method": method}, {"method": method})
 
 
@@ -1022,6 +1048,8 @@ class ProcessAdapter(Adapter):
     def bind(self, ev):
         if os.path.basename(ev.resource) != ev.resource or ev.resource in {".", ".."}:
             return "", "Process authority must name one program"
+        if ev.resource.casefold() in AZURE_CLI_NAMES:
+            return "", AZURE_CLI_BLOCKED
         return PROCESS_TRANSPORT, None
 
     def scope(self, p):
@@ -1062,6 +1090,8 @@ class ProcessAdapter(Adapter):
             text = None if startup else _shell_command_text(argv)
             words = _plain_command(text) if text is not None else None
             chain = _command_chain(words) if words is not None and _direct_program(words) else None
+            if chain and any(name.casefold() in AZURE_CLI_NAMES for name in chain):
+                raise AirlockError(AZURE_CLI_BLOCKED)
             candidates = []
             if chain:
                 try:
@@ -1099,6 +1129,8 @@ class ProcessAdapter(Adapter):
             raise AirlockError("argv[0] does not name the executed program")
         detail.update(program=program, executable=resolved, shell=False)
         chain = _command_chain(argv)
+        if chain and any(name.casefold() in AZURE_CLI_NAMES for name in chain):
+            raise AirlockError(AZURE_CLI_BLOCKED)
 
         def script():
             return Effect(
