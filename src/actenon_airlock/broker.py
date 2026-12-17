@@ -33,6 +33,12 @@ from actenon_protocol.effects import EFFECT_PROFILE
 from actenon_scan.authority import classify_http
 
 from .adapters import CHANNELS, Context, scope
+from .azure_runtime import (
+    AZURE_ARM_ORIGIN,
+    AZURE_IGNORED_HEADERS,
+    apply_vm_restart_profiles,
+    vm_restart_candidate,
+)
 from .manifest import (
     SECRET_NAME,
     AirlockError,
@@ -67,12 +73,50 @@ class HttpDispatch:
         self.broker, self.url, self.method = broker, effect.target, effect.params["method"]
         self.body = base64.b64decode(message.get("body", ""), validate=True)
         if (
+            vm_restart_candidate(self.method, self.url, broker.context.azure_vm_restarts)
+            is not None
+        ):
+            request_headers = message.get("headers", {})
+            marker = broker.markers.get("AZURE_ACCESS_TOKEN")
+            if not isinstance(request_headers, dict):
+                raise AirlockError("Azure VM restart requires HTTP headers")
+            if any(
+                not isinstance(name, str) or name.casefold() not in AZURE_IGNORED_HEADERS
+                for name in request_headers
+            ):
+                raise AirlockError("Azure VM restart request contains unsupported headers")
+            authorization = next(
+                (
+                    value
+                    for name, value in request_headers.items()
+                    if name.casefold() == "authorization"
+                ),
+                None,
+            )
+            credential = broker.credentials.get(marker) if marker else None
+            if not marker or authorization != "Bearer " + marker or credential is None:
+                raise AirlockError(
+                    "Azure VM restart requires a parent-bound AZURE_ACCESS_TOKEN credential"
+                )
+            if credential[1] != AZURE_ARM_ORIGIN:
+                raise AirlockError(
+                    "Azure VM restart requires a parent-bound AZURE_ACCESS_TOKEN credential"
+                )
+            if self.method != "POST" or self.body:
+                raise AirlockError("Azure VM restart permits only the reviewed empty-body POST")
+        if (
             len(self.body) > LIMIT // 2
             or MARKER.search(self.url)
             or MARKER.search(self.body.decode(errors="ignore"))
         ):
             raise AirlockError("Credential handles are forbidden in URLs and request bodies")
-        self.headers, _ = broker._headers(message.get("headers", {}), self.url, materialize=False)
+        input_headers = (
+            {"Authorization": authorization}
+            if vm_restart_candidate(self.method, self.url, broker.context.azure_vm_restarts)
+            is not None
+            else message.get("headers", {})
+        )
+        self.headers, _ = broker._headers(input_headers, self.url, materialize=False)
         for name, value in self.headers.items():
             if name.lower() == "content-length" and value != str(len(self.body)):
                 raise AirlockError("Content-Length differs from the exact approved body")
@@ -165,7 +209,10 @@ class Broker:
             capability(p) for p in current["powers"]
         }
         self.context = Context(
-            root=state.root, home=Path.home(), search_path=os.environ.get("PATH", os.defpath)
+            root=state.root,
+            home=Path.home(),
+            search_path=os.environ.get("PATH", os.defpath),
+            azure_vm_restarts=tuple(current.get("protected_azure_vm_restarts", [])),
         )
         self.bindings = dict(WELL_KNOWN, **(bindings or {}))
         self.credentials = {}
@@ -317,16 +364,20 @@ class Broker:
 
     def _http_effect_descriptor(self, intent) -> dict:
         """Trusted HTTP byte identity, independent of code/proof/run metadata."""
+        semantic_key = {
+            name: intent.action.parameters[name]
+            for name in ("method", "body_sha256", "headers_effect_sha256")
+        }
+        if intent.action.parameters.get("azure_vm_restart") is True:
+            semantic_key["azure_vm_restart"] = True
+            semantic_key["request_url"] = intent.action.parameters["request_url"]
         return {
             "profile": EFFECT_PROFILE,
             "namespace": self.effect_namespace,
             "kind": "semantic",
             "action_type": intent.action.capability,
             "target": {"type": intent.target.resource_type, "id": intent.target.resource_id},
-            "semantic_key": {
-                name: intent.action.parameters[name]
-                for name in ("method", "body_sha256", "headers_effect_sha256")
-            },
+            "semantic_key": semantic_key,
         }
 
     def _settle_http_effect(self, intent, proof, outcome, dispatch, grant):
@@ -423,7 +474,7 @@ class Broker:
             action = Action(
                 grant_id=approved_grant.id,
                 type=cap,
-                target=target,
+                target=effect.detail.get("authority_target", target),
                 params={
                     **effect.params,
                     **(dispatch.params if dispatch else {}),
@@ -645,7 +696,11 @@ class Broker:
 def launch(root: Path, command: list[str], bindings: dict | None = None) -> int:
     if os.name != "posix":
         raise AirlockError("The brokered Python launcher currently requires Linux or macOS")
-    current = discover(root)
+    state = State(root)
+    approved = state.approved()
+    current = apply_vm_restart_profiles(
+        discover(root), approved.get("protected_azure_vm_restarts", [])
+    )
     if current["parse_errors"]:
         raise AirlockError("Source parse errors block runtime launch")
     missing = unadapted(current)
@@ -654,8 +709,6 @@ def launch(root: Path, command: list[str], bindings: dict | None = None) -> int:
             "No Airlock adapter can intercept these Scan powers, so launch is refused: "
             + ", ".join(missing)
         )
-    state = State(root)
-    approved = state.approved()
     diff = authority_diff(approved, current)
     if diff["added"]:
         print(f"AIRLOCK: {len(diff['added'])} new powers remain blocked", file=sys.stderr)
