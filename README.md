@@ -182,6 +182,12 @@ for the candidate image setup, model constraints, evidence and remaining gates.
 - Adapters are registered by Scan power kind: HTTP and GitHub are executed by the broker.
   Unresolved HTTP methods remain blocked. Process and filesystem effects are released to the
   agent after Permit and the Kernel verify them. `email.send` is intercepted and always denied.
+- Direct Azure CLI execution (`az`, including plain wrappers such as `env az ...`) is blocked:
+  the generic process capability names only the executable and cannot constrain Azure actions or
+  resources. Other Azure SDK and direct HTTP paths need their own brokered, action-scoped adapter;
+  the CLI block does not claim to mediate those alternate routes.
+- The preview [brokered Azure VM restart profile](docs/AZURE_VM_RESTART.md) authorizes exact ARM
+  restart endpoints with parent-held credentials; other Azure actions remain denied.
 - Unresolved, template, and unscanned calls are denied one call at a time with a signed receipt;
   they no longer block launch. Launch is refused only for a Scan power kind with no adapter.
 - Receipts are Ed25519-signed and hash-chained; `airlock receipts` verifies them.

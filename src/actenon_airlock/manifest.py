@@ -156,6 +156,8 @@ def authority_diff(before: dict, after: dict) -> dict:
         model_expanded = True
     old_github = before.get("protected_github", [])
     new_github = after.get("protected_github", old_github)
+    old_azure = before.get("protected_azure_vm_restarts", [])
+    new_azure = after.get("protected_azure_vm_restarts", old_azure)
     from .github_runtime import validate_profiles
 
     try:
@@ -178,8 +180,16 @@ def authority_diff(before: dict, after: dict) -> dict:
             "after": new_github,
             "expanded": github_expanded,
         },
+        "azure_constraints": {
+            "before": old_azure,
+            "after": new_azure,
+            "expanded": bool(set(new_azure) - set(old_azure)),
+        },
         "runtime_status": "BLOCKED UNTIL APPROVED"
-        if new.keys() - old.keys() or model_expanded or github_expanded
+        if new.keys() - old.keys()
+        or model_expanded
+        or github_expanded
+        or set(new_azure) - set(old_azure)
         else "APPROVED POWERS ONLY",
     }
 
