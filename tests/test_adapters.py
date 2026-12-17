@@ -1,6 +1,8 @@
 import base64
 import os
+import shutil
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -158,6 +160,31 @@ def test_process_identity_must_match_the_broker_path(tmp_path):
         adapter.classify(proc(["airlock-no-such-program"]), context(tmp_path))
     with pytest.raises(AirlockError, match="positional"):
         adapter.classify(proc(["/bin/sh", "-c", "true", "x"]), context(tmp_path))
+
+
+def test_azure_cli_is_blocked_for_direct_and_wrapped_processes(tmp_path, monkeypatch):
+    fakebin = tmp_path / "bin"
+    fakebin.mkdir()
+    fake_az = fakebin / "az"
+    fake_az.write_text("#!/bin/sh\n")
+    fake_az.chmod(0o755)
+    search_path = str(fakebin) + os.pathsep + PATH
+    real_which = shutil.which
+    monkeypatch.setattr(
+        "actenon_airlock.adapters.shutil.which",
+        lambda name, path=None: str(fake_az) if name == "az" else real_which(name, path=path),
+    )
+    ctx = Context(root=Path(tmp_path), home=Path.home(), search_path=search_path)
+    adapter = REGISTRY["process"]
+
+    assert "brokered Azure VM restart profile" in adapter.bind(SimpleNamespace(resource="az"))[1]
+    for argv in (
+        ["az", "vm", "restart", "--name", "demo-vm"],
+        ["env", "az", "vm", "delete", "--name", "demo-vm"],
+        ["/bin/sh", "-c", "az vm delete --name demo-vm"],
+    ):
+        with pytest.raises(AirlockError, match="brokered Azure VM restart profile"):
+            adapter.classify(proc(argv, search_path=search_path), ctx)
 
 
 def test_filesystem_requests_use_scan_path_spellings(tmp_path):

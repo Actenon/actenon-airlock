@@ -8,6 +8,7 @@ import pytest
 
 from actenon_airlock import adapters
 from actenon_airlock.cli import main
+from actenon_airlock.manifest import discover
 from actenon_airlock.state import State
 
 LOCAL_TOUCH = {"action": "process.exec", "resource": "touch", "transport": "local-process"}
@@ -43,6 +44,32 @@ def test_approved_process_is_released_with_kernel_receipt(project):
     assert row["credential_released"] is False and row["execution_occurred"] is None
     assert row["evidence"] == {"file": "main.py", "line": 2, "end_line": 2, "col": 1}
     assert "AIRLOCK ALLOW process.exec" in result.stderr
+
+
+def test_azure_cli_is_blocked_even_with_a_legacy_process_approval(project, monkeypatch):
+    state = project(
+        "import subprocess\n"
+        'subprocess.run(["az", "vm", "restart", "--name", "demo-vm"], check=True)\n'
+    )
+    fakebin = state.root / "fakebin"
+    fakebin.mkdir()
+    marker = state.root / "az-was-executed"
+    fake_az = fakebin / "az"
+    fake_az.write_text(f"#!/bin/sh\nprintf called > {marker}\n")
+    fake_az.chmod(0o755)
+    monkeypatch.setenv("PATH", str(fakebin) + os.pathsep + os.environ.get("PATH", os.defpath))
+
+    legacy = dict(discover(state.root, env={}), command=["main.py"])
+    legacy["powers"] = [{"action": "process.exec", "resource": "az", "transport": "local-process"}]
+    state.approve(legacy)
+
+    result = run(state)
+    assert result.returncode == 3, result.stderr
+    assert not marker.exists()
+    row = receipts(state)[-1]
+    assert row["decision"] == "DENY"
+    assert row["execution_occurred"] is False
+    assert "brokered Azure VM restart profile" in row["reason"]
 
 
 def test_unapproved_process_is_denied_before_spawn(project):

@@ -50,10 +50,16 @@ def render(diff: dict) -> str:
     github = diff.get("github_constraints", {})
     if github.get("before") != github.get("after"):
         lines.append("GitHub creations changed: " + json.dumps(github["after"], sort_keys=True))
+    azure = diff.get("azure_constraints", {})
+    if azure.get("before") != azure.get("after"):
+        lines.append(
+            "Azure VM restart profiles changed: " + json.dumps(azure["after"], sort_keys=True)
+        )
     if (
         not any(diff[k] for k in ("added", "removed", "blocked", "parse_errors"))
         and not model.get("expanded")
         and github.get("before") == github.get("after")
+        and azure.get("before") == azure.get("after")
     ):
         lines.append("No authority changes.")
     lines.extend(["", "Runtime: " + diff["runtime_status"]])
@@ -162,6 +168,18 @@ def main(argv=None):
                 "--github", action="store_true", help="Write GitHub job summary and annotations"
             )
         if cmd == "init":
+            p.add_argument(
+                "--azure-vm-restart",
+                action="append",
+                default=[],
+                metavar="ARM_RESOURCE_ID",
+                help="Approve brokered restart of this exact Azure VM; repeat per VM",
+            )
+            p.add_argument(
+                "--clear-azure-vm-restarts",
+                action="store_true",
+                help="Remove all approved brokered Azure VM restarts",
+            )
             github = p.add_mutually_exclusive_group()
             github.add_argument(
                 "--github-create",
@@ -372,6 +390,10 @@ def main(argv=None):
                     "Set a Python command with airlock init --command 'main.py', or airlock run -- main.py"
                 )
             if args.protected:
+                if approved.get("protected_azure_vm_restarts"):
+                    raise AirlockError(
+                        "Azure VM restart profiles currently require the brokered Local Mode path"
+                    )
                 from .protected import DEFAULT_IMAGE, launch_protected
 
                 if command[0].endswith(".py") or command[0] == "-m":
@@ -399,6 +421,27 @@ def main(argv=None):
                     raise AirlockError("Credential binding must be NAME=HTTPS_ORIGIN")
                 bindings[name] = origin(url)
             current["credential_bindings"] = bindings
+            from .azure_runtime import (
+                AZURE_ARM_ORIGIN,
+                apply_vm_restart_profiles,
+                validate_vm_restart_profiles,
+            )
+
+            if args.azure_vm_restart and args.clear_azure_vm_restarts:
+                raise AirlockError("Choose Azure VM restart profiles or clear them, not both")
+            azure_profiles = validate_vm_restart_profiles(
+                []
+                if args.clear_azure_vm_restarts
+                else args.azure_vm_restart
+                if args.azure_vm_restart
+                else before.get("protected_azure_vm_restarts", [])
+            )
+            if azure_profiles and bindings.get("AZURE_ACCESS_TOKEN") != AZURE_ARM_ORIGIN:
+                raise AirlockError(
+                    "Azure VM restart requires "
+                    "--credential AZURE_ACCESS_TOKEN=https://management.azure.com"
+                )
+            current = apply_vm_restart_profiles(current, azure_profiles)
             from .github_runtime import read_profile_file, review_for, scan_power, validate_profiles
 
             current["protected_github"] = validate_profiles(
@@ -486,6 +529,9 @@ def main(argv=None):
             if not args.json and current["protected_github"]:
                 print("\nExact GitHub creations (trusted only with --approve):")
                 print(json.dumps(current["protected_github"], sort_keys=True))
+            if not args.json and current["protected_azure_vm_restarts"]:
+                print("\nAzure VM restarts (trusted only with --approve):")
+                print(json.dumps(current["protected_azure_vm_restarts"], sort_keys=True))
             if current["parse_errors"]:
                 raise AirlockError("Parse errors prevent approval")
             if args.approve:
@@ -503,6 +549,13 @@ def main(argv=None):
             checked_in = state.checked_in_approval()
             current["protected_model"] = checked_in.get("protected_model", {})
             current["protected_github"] = checked_in.get("protected_github", [])
+            current["protected_azure_vm_restarts"] = checked_in.get(
+                "protected_azure_vm_restarts", []
+            )
+            current["credential_bindings"] = checked_in.get("credential_bindings", {})
+        from .azure_runtime import apply_vm_restart_profiles
+
+        current = apply_vm_restart_profiles(current, current.get("protected_azure_vm_restarts", []))
         diff = authority_diff(before, current)
         if args.output:
             atomic_json(args.output, diff, 0o644)
@@ -523,6 +576,7 @@ def main(argv=None):
                 or diff["parse_errors"]
                 or diff["model_constraints"]["expanded"]
                 or diff["github_constraints"]["expanded"]
+                or diff["azure_constraints"]["expanded"]
             ):
                 print(
                     "::error title=Airlock Authority Review::New or unresolved powers remain blocked"
@@ -534,6 +588,7 @@ def main(argv=None):
                 any(diff[k] for k in ("added", "blocked", "parse_errors"))
                 or diff["model_constraints"]["expanded"]
                 or diff["github_constraints"]["expanded"]
+                or diff["azure_constraints"]["expanded"]
             )
             else 0
         )
