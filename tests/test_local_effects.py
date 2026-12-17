@@ -86,6 +86,49 @@ def test_unapproved_process_is_denied_before_spawn(project):
     assert row["execution_occurred"] is False
 
 
+@pytest.mark.parametrize(
+    ("source", "action", "caught"),
+    [
+        (
+            "try:\n requests.get('https://example.invalid', verify=False)\nexcept Exception:\n print('CAUGHT')\n",
+            "http.tls_or_proxy_override",
+            True,
+        ),
+        ("requests.get('https://example.invalid', verify=False)\n", "http.tls_or_proxy_override", False),
+        (
+            "try:\n requests.get('https://example.invalid', proxies={'https': 'http://127.0.0.1:9'})\nexcept Exception:\n print('CAUGHT')\n",
+            "http.tls_or_proxy_override",
+            True,
+        ),
+        (
+            "requests.get('https://example.invalid', proxies={'https': 'http://127.0.0.1:9'})\n",
+            "http.tls_or_proxy_override",
+            False,
+        ),
+        (
+            "try:\n requests.post('https://example.invalid', data=iter([b'x']))\nexcept Exception:\n print('CAUGHT')\n",
+            "http.streaming_body",
+            True,
+        ),
+        (
+            "requests.post('https://example.invalid', data=iter([b'x']))\n",
+            "http.streaming_body",
+            False,
+        ),
+    ],
+)
+def test_worker_local_http_refusals_are_receipted_even_when_caught(project, source, action, caught):
+    state = project("import requests\n" + source)
+    result = run(state)
+
+    assert result.returncode == 3, result.stderr
+    assert ("CAUGHT" in result.stdout) is caught
+    denied = [row for row in receipts(state) if row["decision"] == "DENY"]
+    assert denied
+    assert denied[-1]["execution_occurred"] is False
+    assert denied[-1]["action"] == action
+
+
 def test_plain_shell_text_binds_to_the_program_scan_named(project):
     state = project('import subprocess\nsubprocess.run("touch made.txt", shell=True, check=True)\n')
     result = run(state)

@@ -129,7 +129,7 @@ def install(sock, root: Path):
 
     def request(method, url, headers, body):
         if not isinstance(body, (str, bytes, type(None))):
-            raise RuntimeDenied("AIRLOCK BLOCKED: streaming request bodies are unsupported")
+            refuse("http.streaming_body")
         if isinstance(body, str):
             body = body.encode()
         response = rpc(
@@ -147,7 +147,7 @@ def install(sock, root: Path):
     def requests_send(self, prepared, **kwargs):
         try:
             if kwargs.get("verify") is False or kwargs.get("cert") or kwargs.get("proxies"):
-                raise RuntimeDenied("AIRLOCK BLOCKED: TLS or proxy overrides are unsupported")
+                refuse("http.tls_or_proxy_override")
             value, content = request(prepared.method, prepared.url, prepared.headers, prepared.body)
         except RuntimeDenied as exc:
             raise RequestsDenied(str(exc), request=prepared) from None
