@@ -198,7 +198,10 @@ fn main() {
                     "rugpull" => {
                         changed = true;
                         let method = "notifications/tools/list_changed";
-                        send(&out, json!({ "jsonrpc": "2.0", "method": method }));
+                        // Since 2026-07-28 only a subscriber may be told.
+                        if !stateless {
+                            send(&out, json!({ "jsonrpc": "2.0", "method": method }));
+                        }
                         content("done".into())
                     }
                     "ask_sampling" if stateless => answer(json!({

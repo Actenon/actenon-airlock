@@ -374,6 +374,9 @@ fn what_worked_in_shadow_works_in_enforce_and_nothing_wider() {
     observed.push(call(9, "no_such_tool", json!({})));
     let (report, policy) = shadow(&state, dir.path(), &observed);
     assert!(report.contains("13 tools advertised"), "{report}");
+    // Three offered tools were called; `no_such_tool` was never offered.
+    assert!(report.contains("10 of 13 tools unused"), "{report}");
+    assert!(report.contains("airlock.toml: 13 -> 3 tools"), "{report}");
     assert!(report.contains("path (failed): /etc/hosts"), "{report}");
     assert!(
         report.contains("1 call(s) to 'read_file' failed"),
@@ -523,4 +526,50 @@ fn progress_reaches_the_agent_that_asked_and_is_scrubbed() {
     assert_eq!(lines.len(), 3, "{lines:?}");
     let found = matching(&rows, "CREDENTIAL_REFLECTION_ATTEMPT", "vault secret");
     assert_eq!(found.len(), 1);
+}
+
+#[test]
+fn starting_with_the_brake_pulled_says_so_on_stderr_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("airlock.toml");
+    let server = mock_policy("demo", &[], &[("add", "")]);
+    std::fs::write(&policy, format!("version = 1\n{server}")).unwrap();
+    let session = [
+        initialize(),
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#.into(),
+        call(2, "add", json!({ "a": 1, "b": 2 })),
+    ];
+    let input = session.join("\n") + "\n";
+    let start = || {
+        let mut command = airlockd(&dir.path().join("s"));
+        command.args(["enforce", "--stdio", "demo", "--policy"]);
+        let output = run(command.arg(&policy), input.as_bytes());
+        assert!(output.status.success());
+        let notice = b"SAFETY_BRAKE_ACTIVE".as_slice();
+        assert!(!output.stdout.windows(notice.len()).any(|w| w == notice));
+        let stderr = String::from_utf8(output.stderr.clone()).unwrap();
+        (
+            stderr.matches("SAFETY_BRAKE_ACTIVE").count(),
+            answers(&output),
+        )
+    };
+    let brake = |args: &[&str]| {
+        let mut command = airlockd(&dir.path().join("s"));
+        assert!(run(command.arg("brake").args(args), b"").status.success());
+    };
+    let (notices, answers) = start();
+    assert_eq!(notices, 0);
+    assert!(answers[2]["result"].is_object());
+    brake(&["pull"]);
+    let (notices, answers) = start();
+    assert_eq!(notices, 1);
+    // The client still gets a normal answer to every request.
+    assert!(answers[0]["result"].is_object());
+    for answer in &answers[1..] {
+        assert_eq!(answer["error"]["data"]["code"], "HALTED", "{answer}");
+    }
+    brake(&["reset", "--reason", "checked"]);
+    let (notices, answers) = start();
+    assert_eq!(notices, 0);
+    assert!(answers[2]["result"].is_object());
 }

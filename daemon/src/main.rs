@@ -306,14 +306,14 @@ fn admin_command(state: &State, request: Value) -> Result<ExitCode> {
 
 fn report(run: &Path, out: &Path, state_dir: &Path) -> Result<()> {
     let report = Report::load(run)?;
-    let policy = report.write(out)?;
+    let (policy, text) = report.write(out)?;
     let quoted = |path: &Path| format!("'{}'", path.display().to_string().replace('\'', r"'\''"));
     let stdio = report
         .server()
         .map(|name| format!(" --stdio {name}"))
         .unwrap_or_default();
     // Standard output may be carrying MCP, so everything goes to standard error.
-    eprintln!("{}", report.terminal());
+    eprintln!("{}", report.terminal(&text));
     eprintln!("Report:  {}", out.join("report.html").display());
     eprintln!("Policy:  {}", policy.display());
     if let Err(error) = Policy::load(&policy) {
@@ -435,7 +435,10 @@ async fn enforce(
         );
     }
     if core.brake.is_halted() {
-        eprintln!("airlockd: HALTED. Every call is refused until `airlockd brake reset`.");
+        eprintln!(
+            "airlockd: SAFETY_BRAKE_ACTIVE: the brake was pulled earlier. Every call is refused \
+             until an operator runs `airlockd brake reset`."
+        );
     }
     let gateway = Gateway::new(core.clone());
     let front = match &stdio {

@@ -15,6 +15,8 @@ use crate::state::{atomic_write, load_public_key};
 struct Tool {
     pins: Vec<String>,
     description: String,
+    read_only_hint: Option<bool>,
+    destructive_hint: Option<bool>,
     calls: Vec<Value>,
     /// Numbers of the calls that failed or that the server refused.
     failed: BTreeSet<u64>,
@@ -104,21 +106,164 @@ fn escape(value: &str) -> String {
         .replace('\'', "&#39;")
 }
 
+/// The lower-case words of `snake_case`, `kebab-case` or `camelCase`.
+fn words(name: &str) -> Vec<String> {
+    let mut out = vec![String::new()];
+    let mut after_lower = false;
+    for ch in name.chars() {
+        if !ch.is_alphanumeric() || (ch.is_uppercase() && after_lower) {
+            out.push(String::new());
+        }
+        if ch.is_alphanumeric() {
+            let word = out.pop().unwrap_or_default();
+            out.push(word + &ch.to_lowercase().to_string());
+        }
+        after_lower = ch.is_lowercase() || ch.is_numeric();
+    }
+    out.retain(|word| !word.is_empty());
+    out
+}
+
 /// Whether a tool's name suggests it changes things.
 fn sounds_like_writing(name: &str) -> bool {
     let anywhere = [
-        "write", "create", "edit", "delete", "remove", "move", "rename", "update", "append",
-        "save", "put", "mkdir", "patch", "copy", "insert", "replace",
+        "write", "create", "delete", "remove", "move", "rename", "update", "append", "mkdir",
+        "insert", "replace",
     ];
-    // Short enough to appear inside unrelated words, so matched whole.
+    // Found inside unrelated words (credit, compute, dispatch), so only at the start.
+    let start = ["edit", "save", "put", "patch", "copy"];
+    // Short enough to begin unrelated words, so matched whole.
     let whole = [
         "add", "commit", "checkout", "reset", "init", "clone", "merge", "stash", "set", "touch",
+        "drop", "purge", "truncate", "unlink", "push",
     ];
     let lower = name.to_ascii_lowercase();
     anywhere.iter().any(|word| lower.contains(word))
-        || lower
-            .split(|ch: char| !ch.is_ascii_alphanumeric())
-            .any(|word| whole.contains(&word))
+        || words(name).iter().any(|word| {
+            whole.contains(&word.as_str()) || start.iter().any(|part| word.starts_with(part))
+        })
+}
+
+/// What a tool says it does. The report never claims to have tested it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Effect {
+    Write,
+    Unstated,
+    Read,
+}
+
+impl Effect {
+    const ALL: [(Self, &'static str); 3] = [
+        (Self::Write, "Write or destructive"),
+        (Self::Unstated, "Effect not stated"),
+        (Self::Read, "Read or metadata"),
+    ];
+
+    /// From the server's hints and the name. A server that calls `delete_file`
+    /// read-only is not believed, and an unclear tool is not called harmless.
+    fn of(name: &str, tool: &Tool) -> Self {
+        if sounds_like_writing(name)
+            || tool.destructive_hint == Some(true) && tool.read_only_hint != Some(true)
+            || tool.read_only_hint == Some(false)
+        {
+            return Self::Write;
+        }
+        let reads = [
+            "get", "list", "read", "search", "find", "show", "view", "describe", "count", "fetch",
+        ];
+        let first = words(name).into_iter().next().unwrap_or_default();
+        if tool.read_only_hint == Some(true) || reads.contains(&first.as_str()) {
+            Self::Read
+        } else {
+            Self::Unstated
+        }
+    }
+}
+
+/// `part` of `whole` as a percentage. Rounding never turns "some" into 0 or 100.
+fn percent(part: usize, whole: usize) -> String {
+    if whole == 0 || part == 0 {
+        return "0%".into();
+    }
+    if part >= whole {
+        return "100%".into();
+    }
+    let tenths = ((part * 1000 + whole / 2) / whole).clamp(1, 999);
+    match tenths % 10 {
+        0 => format!("{}%", tenths / 10),
+        rest => format!("{}.{rest}%", tenths / 10),
+    }
+}
+
+/// `/work/project/a` as `./project/a` for a reader who is in `/work`.
+fn nearby(path: &str, here: Option<&Path>) -> String {
+    let below = here.and_then(|here| Path::new(path).strip_prefix(here).ok());
+    match below {
+        Some(below) if below.as_os_str().is_empty() => ".".into(),
+        Some(below) => format!("./{}", below.display()),
+        None => path.to_string(),
+    }
+}
+
+fn tools_text(count: usize) -> String {
+    format!("{count} {}", if count == 1 { "tool" } else { "tools" })
+}
+
+/// `a, b, c`, broken into indented lines.
+fn wrapped(names: &[&str], indent: &str) -> String {
+    let mut out = String::new();
+    let mut width = 0;
+    for (index, name) in names.iter().enumerate() {
+        let mut name = comment(name);
+        if index + 1 < names.len() {
+            name.push(',');
+        }
+        let length = name.chars().count();
+        if index == 0 || width + 1 + length > 76 {
+            if index > 0 {
+                out.push('\n');
+            }
+            out.push_str(indent);
+            width = indent.len() + length;
+        } else {
+            out.push(' ');
+            width += 1 + length;
+        }
+        out.push_str(&name);
+    }
+    out.push('\n');
+    out
+}
+
+/// What a policy file grants, read back from the file itself.
+struct Granted {
+    tools: BTreeSet<String>,
+    /// (path, writable)
+    roots: Vec<(String, bool)>,
+}
+
+impl Granted {
+    fn read(policy: &str) -> Option<Self> {
+        let policy: toml::Value = toml::from_str(policy).ok()?;
+        let tables = |value: &toml::Value, key: &str| -> Vec<toml::Value> {
+            let found = value.get(key).and_then(toml::Value::as_array);
+            found.cloned().unwrap_or_default()
+        };
+        let string = |value: &toml::Value, key: &str| -> Option<String> {
+            Some(value.get(key)?.as_str()?.to_string())
+        };
+        let servers = tables(&policy, "mcp");
+        let tools = servers.iter().flat_map(|server| tables(server, "tool"));
+        let roots = tables(&policy, "root");
+        let writable = |root: &toml::Value| root.get("write")?.as_bool();
+        Some(Self {
+            tools: tools.filter_map(|tool| string(&tool, "name")).collect(),
+            roots: roots
+                .iter()
+                .filter_map(|root| Some((string(root, "path")?, writable(root)?)))
+                .collect(),
+        })
+    }
 }
 
 fn makes_directories(name: &str) -> bool {
@@ -219,6 +364,8 @@ impl Report {
                 let tool = self.tools.entry(text(&detail["tool"])).or_default();
                 tool.pins.push(text(&detail["sha256"]));
                 tool.description = text(&detail["description"]);
+                tool.read_only_hint = detail["read_only_hint"].as_bool();
+                tool.destructive_hint = detail["destructive_hint"].as_bool();
             }
             "mcp.tools/call" => {
                 let tool = self.tools.entry(text(&detail["tool"])).or_default();
@@ -266,12 +413,78 @@ impl Report {
         self.tools.values().filter(|t| !t.pins.is_empty()).count()
     }
 
+    /// Tools the server offered, by effect and then by name.
+    fn offered(&self, used: bool) -> Vec<(Effect, &str, &Tool)> {
+        let tools = self.tools.iter();
+        let mut out: Vec<_> = tools
+            .filter(|(_, tool)| !tool.pins.is_empty() && tool.calls.is_empty() != used)
+            .map(|(name, tool)| (Effect::of(name, tool), name.as_str(), tool))
+            .collect();
+        out.sort_by_key(|(effect, name, _)| (*effect, *name));
+        out
+    }
+
+    /// Counts and names only: what was offered, what was called, what the policy
+    /// grants. Each entry is a sentence and the names it is about.
+    fn excess(&self, policy: &str, here: Option<&Path>) -> Vec<(String, Vec<&str>)> {
+        let offered = self.advertised();
+        if offered == 0 {
+            return Vec::new();
+        }
+        let unused = self.offered(false);
+        let mut out = vec![(
+            format!(
+                "{} of {} unused ({} excess surface)",
+                unused.len(),
+                tools_text(offered),
+                percent(unused.len(), offered)
+            ),
+            Vec::new(),
+        )];
+        for (effect, what) in [
+            (Effect::Write, "write or destructive"),
+            (Effect::Unstated, "effect not stated"),
+        ] {
+            let of_effect = unused.iter().filter(|(found, _, _)| *found == effect);
+            let names: Vec<&str> = of_effect.map(|(_, name, _)| *name).collect();
+            if !names.is_empty() {
+                out.push((format!("Unused, {what} ({}):", names.len()), names));
+            }
+        }
+        if let Some(granted) = Granted::read(policy) {
+            let offers = |name: &&String| {
+                let tool = self.tools.get(*name);
+                tool.is_some_and(|tool| !tool.pins.is_empty())
+            };
+            let allowed = granted.tools.iter().filter(offers).count();
+            out.push((
+                format!(
+                    "Generated airlock.toml: {offered} -> {} ({} smaller tool surface)",
+                    tools_text(allowed),
+                    percent(offered - allowed, offered)
+                ),
+                Vec::new(),
+            ));
+            for (path, write) in &granted.roots {
+                let access = if *write { "read and write" } else { "read" };
+                out.push((
+                    format!(
+                        "Guarded paths stay inside: {} ({access})",
+                        comment(&nearby(path, here))
+                    ),
+                    Vec::new(),
+                ));
+            }
+        }
+        out
+    }
+
     fn calls(&self) -> usize {
         self.tools.values().map(|tool| tool.calls.len()).sum()
     }
 
     /// (tool, sink kind, one-line summary)
-    fn sinks(&self) -> Vec<(String, String, String)> {
+    fn sinks(&self, here: Option<&Path>) -> Vec<(String, String, String)> {
         let mut out = BTreeSet::new();
         for (name, tool) in &self.tools {
             let sinks = tool.calls.iter().flat_map(|call| {
@@ -292,7 +505,11 @@ impl Report {
                         parts.extend(list(&sink["hazards"]).iter().map(|h| format!("! {h}")));
                         parts.join(", ")
                     }
-                    "path" => list(&sink["values"]).join(", "),
+                    "path" => {
+                        let paths = list(&sink["values"]);
+                        let paths: Vec<String> = paths.iter().map(|p| nearby(p, here)).collect();
+                        paths.join(", ")
+                    }
                     "url" => text(&sink["host"]),
                     _ => sink["value"].to_string(),
                 };
@@ -324,7 +541,7 @@ impl Report {
         for (method, count) in &self.server_requests {
             out.push(format!("the server sent {method} to the client ({count}x)"));
         }
-        for (tool, kind, what) in self.sinks() {
+        for (tool, kind, what) in self.sinks(None) {
             if kind == "sql" && what.contains("! ") {
                 out.push(format!("tool '{tool}' ran hazardous SQL, {what}"));
             }
@@ -347,9 +564,16 @@ impl Report {
         out
     }
 
-    pub fn terminal(&self) -> String {
+    /// `policy` is the text of the starter policy, which the summary counts.
+    /// Paths are shortened only for a reader in the session's own directory.
+    pub fn terminal(&self, policy: &str) -> String {
+        let cwd = self.start["cwd"].as_str().map(Path::new);
+        let here = cwd.filter(|cwd| {
+            let current = std::env::current_dir().ok();
+            cwd.components().count() > 1 && current.as_deref() == Some(cwd)
+        });
         let mut out = String::from("\nSHADOW AUTHORITY REPORT\n");
-        let used = self.tools.values().filter(|t| !t.calls.is_empty()).count();
+        let used = self.offered(true).len();
         let _ = writeln!(
             out,
             "  {} [{}]  {} tools advertised, {used} used, {} calls, {} HTTP destinations",
@@ -365,16 +589,49 @@ impl Report {
             self.receipts,
             self.head.get(..16).unwrap_or("")
         );
-        if !self.tools.is_empty() {
-            out.push_str("\nTOOLS\n");
-            for (name, tool) in &self.tools {
-                let calls = match tool.calls.len() {
-                    0 => "unused".to_string(),
-                    1 => "1 call".to_string(),
-                    count => format!("{count} calls"),
-                };
-                let pin = tool.pins.last().map_or("", |pin| &pin[..pin.len().min(12)]);
-                let _ = writeln!(out, "  {:<32} {calls:<10} {pin}", comment(name));
+        let excess = self.excess(policy, here);
+        if !excess.is_empty() {
+            out.push_str("\nEXCESS STANDING AUTHORITY\n");
+            for (line, names) in &excess {
+                let _ = writeln!(out, "  {line}");
+                if !names.is_empty() {
+                    out.push_str(&wrapped(names, "    "));
+                }
+            }
+            for line in BASIS {
+                let _ = writeln!(out, "  {line}");
+            }
+        }
+        let findings = self.findings();
+        if !findings.is_empty() || excess.is_empty() {
+            out.push_str("\nFINDINGS\n");
+            if findings.is_empty() {
+                out.push_str("  none in this session\n");
+            }
+            for finding in findings {
+                let _ = writeln!(out, "  ! {}", comment(&finding));
+            }
+        }
+        for (title, used) in [("USED TOOLS", true), ("UNUSED TOOLS", false)] {
+            let tools = self.offered(used);
+            if tools.is_empty() {
+                continue;
+            }
+            let _ = writeln!(out, "\n{title}");
+            for (effect, heading) in Effect::ALL {
+                let mut tools = tools.iter().filter(|tool| tool.0 == effect).peekable();
+                if tools.peek().is_some() {
+                    let _ = writeln!(out, "  {heading}");
+                }
+                for (_, name, tool) in tools {
+                    let calls = match tool.calls.len() {
+                        0 => "unused".to_string(),
+                        1 => "1 call".to_string(),
+                        count => format!("{count} calls"),
+                    };
+                    let pin = tool.pins.last().map_or("", |pin| &pin[..pin.len().min(12)]);
+                    let _ = writeln!(out, "    {:<30} {calls:<10} {pin}", comment(name));
+                }
             }
         }
         if !self.http.is_empty() {
@@ -384,27 +641,19 @@ impl Report {
                 let _ = writeln!(out, "  {} ({}x)", comment(&line), seen.requests);
             }
         }
-        let sinks = self.sinks();
+        let sinks = self.sinks(here);
         if !sinks.is_empty() {
             out.push_str("\nSINKS\n");
             for (tool, kind, what) in sinks {
                 let _ = writeln!(out, "  {kind:<6} {}", comment(&format!("{tool}  {what}")));
             }
         }
-        out.push_str("\nFINDINGS\n");
-        let findings = self.findings();
-        if findings.is_empty() {
-            out.push_str("  none in this session\n");
-        }
-        for finding in findings {
-            let _ = writeln!(out, "  ! {}", comment(&finding));
-        }
         out
     }
 
     pub fn html(&self, policy: &str) -> String {
         let mut out = String::from(HTML_HEAD);
-        let used = self.tools.values().filter(|t| !t.calls.is_empty()).count();
+        let used = self.offered(true).len();
         let _ = write!(
             out,
             "<h1>Shadow Authority Report</h1><p>{} over {}. {} tools advertised, {used} used, \
@@ -418,11 +667,27 @@ impl Report {
             self.receipts,
             escape(&self.head),
         );
-        out.push_str("<h2>Findings</h2>");
+        let excess = self.excess(policy, None);
+        if !excess.is_empty() {
+            out.push_str("<h2>Excess standing authority</h2>");
+            for (index, (line, names)) in excess.iter().enumerate() {
+                let class = if index == 0 { " class=lead" } else { "" };
+                let _ = write!(out, "<p{class}>{}", escape(line));
+                for (index, name) in names.iter().enumerate() {
+                    let comma = if index == 0 { "" } else { "," };
+                    let _ = write!(out, "{comma} <code>{}</code>", escape(name));
+                }
+                out.push_str("</p>");
+            }
+            let _ = write!(out, "<p class=dim>{}</p>", escape(&BASIS.join(" ")));
+        }
         let findings = self.findings();
-        if findings.is_empty() {
+        if !findings.is_empty() || excess.is_empty() {
+            out.push_str("<h2>Findings</h2>");
+        }
+        if findings.is_empty() && excess.is_empty() {
             out.push_str("<p>None in this session.</p>");
-        } else {
+        } else if !findings.is_empty() {
             out.push_str("<ul class=bad>");
             for finding in findings {
                 let _ = write!(out, "<li>{}</li>", escape(&finding));
@@ -447,20 +712,26 @@ impl Report {
             }
             out.push_str("</table></div>");
         };
-        let tools = self.tools.iter().map(|(name, tool)| {
-            vec![
-                name.clone(),
-                tool.calls.len().to_string(),
-                tool.failed.len().to_string(),
-                tool.pins.join(" then "),
-                tool.description.clone(),
-            ]
-        });
-        table(
-            "Tools",
-            &["Name", "Calls", "Errors", "SHA-256 pin", "Description"],
-            tools.collect(),
-        );
+        for (title, used) in [("Used tools", true), ("Unused tools", false)] {
+            let tools = self.offered(used);
+            for (effect, heading) in Effect::ALL {
+                let tools = tools.iter().filter(|tool| tool.0 == effect);
+                let rows = tools.map(|(_, name, tool)| {
+                    vec![
+                        name.to_string(),
+                        tool.calls.len().to_string(),
+                        tool.failed.len().to_string(),
+                        tool.pins.join(" then "),
+                        tool.description.clone(),
+                    ]
+                });
+                table(
+                    &format!("{title}: {}", heading.to_lowercase()),
+                    &["Name", "Calls", "Errors", "SHA-256 pin", "Description"],
+                    rows.collect(),
+                );
+            }
+        }
         let http = self.http.iter().map(|((method, host, port, path), seen)| {
             let query: Vec<String> = seen.query.iter().cloned().collect();
             vec![
@@ -476,7 +747,7 @@ impl Report {
             &["Method", "Host", "Path", "Query keys", "Requests"],
             http.collect(),
         );
-        let sinks = self.sinks().into_iter().map(|(a, b, c)| vec![a, b, c]);
+        let sinks = self.sinks(None).into_iter().map(|(a, b, c)| vec![a, b, c]);
         table("Sinks", &["Tool", "Kind", "Observed"], sinks.collect());
         let calls = self.tools.iter().flat_map(|(name, tool)| {
             tool.calls.iter().map(move |call| {
@@ -862,20 +1133,26 @@ impl Report {
         }
     }
 
-    /// Writes `report.html` and `airlock.toml`, returning the policy path.
-    pub fn write(&self, dir: &Path) -> Result<PathBuf> {
+    /// Writes `report.html` and `airlock.toml`, returning the policy path and text.
+    pub fn write(&self, dir: &Path) -> Result<(PathBuf, String)> {
         let policy = self.policy();
         let path = dir.join("airlock.toml");
         atomic_write(&path, policy.as_bytes(), 0o600, false)?;
         let html = self.html(&policy);
         atomic_write(&dir.join("report.html"), html.as_bytes(), 0o600, false)?;
-        Ok(path)
+        Ok((path, policy))
     }
 
     pub fn server(&self) -> Option<&str> {
         (self.start["transport"] == "mcp-stdio").then_some(self.server.as_str())
     }
 }
+
+/// Where the summary's words come from.
+const BASIS: [&str; 2] = [
+    "Unused: not called in this session. Write, read: from tool names and the",
+    "server's own hints. airlockd did not run or test the unused tools.",
+];
 
 const HTML_HEAD: &str = r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
@@ -886,10 +1163,201 @@ const HTML_HEAD: &str = r#"<!doctype html>
 body{margin:0;font:15px/1.5 system-ui,sans-serif}
 main{max-width:1000px;margin:auto;padding:32px 20px}
 h1{font-size:26px;margin:0 0 8px}h2{font-size:17px;margin:32px 0 8px}
-.dim{opacity:.7}.wide{overflow-x:auto}.bad li{margin:4px 0}
+.dim{opacity:.7}.lead{font-size:20px;font-weight:600;margin:0}.wide{overflow-x:auto}.bad li{margin:4px 0}
 table{border-collapse:collapse;width:100%}
 th,td{text-align:left;vertical-align:top;padding:6px 10px 6px 0;border-bottom:1px solid #8884}
 td{overflow-wrap:anywhere;min-width:60px}
 code,pre{font:13px/1.45 ui-monospace,monospace}
 pre{overflow-x:auto;padding:14px;border:1px solid #8884;border-radius:6px}
 </style></head><body><main>"#;
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn copy_and_commit_are_writes_and_lookalikes_are_not() {
+        for name in [
+            "copy_file",
+            "git_commit",
+            "git_add",
+            "git_checkout",
+            "moveFile",
+            "deleteFile",
+            "putObject",
+            "drop_table",
+        ] {
+            assert!(sounds_like_writing(name), "{name}");
+        }
+        for name in [
+            "read_file",
+            "git_diff",
+            "get_credit",
+            "compute",
+            "dispatch_info",
+            "get_settings",
+            "list_commits",
+        ] {
+            assert!(!sounds_like_writing(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn effects_come_from_names_and_hints_and_doubt_is_not_called_reading() {
+        let effect = |name: &str, read_only_hint, destructive_hint| {
+            let tool = Tool {
+                read_only_hint,
+                destructive_hint,
+                ..Tool::default()
+            };
+            Effect::of(name, &tool)
+        };
+        assert_eq!(effect("list_files", None, None), Effect::Read);
+        assert_eq!(effect("directory_tree", Some(true), None), Effect::Read);
+        assert_eq!(effect("directory_tree", None, None), Effect::Unstated);
+        assert_eq!(effect("execute_command", None, None), Effect::Unstated);
+        assert_eq!(effect("execute", Some(false), Some(true)), Effect::Write);
+        assert_eq!(effect("get_and_wipe", Some(false), None), Effect::Write);
+        // A server cannot talk the report out of it.
+        assert_eq!(effect("delete_file", Some(true), None), Effect::Write);
+    }
+
+    #[test]
+    fn cut_text_is_marked_and_whole_text_is_not() {
+        assert_eq!(comment(&"a".repeat(160)), "a".repeat(160));
+        let cut = comment(&"é".repeat(161));
+        assert_eq!(cut, "é".repeat(160) + "…");
+        assert_eq!(comment("a\nb\u{1b}[31m"), "a b [31m");
+    }
+
+    #[test]
+    fn only_paths_really_below_are_shortened() {
+        let here = Some(Path::new("/work"));
+        assert_eq!(nearby("/work/project/a", here), "./project/a");
+        assert_eq!(nearby("/work", here), ".");
+        for path in ["/workshop/a", "/etc/hosts", "project/a"] {
+            assert_eq!(nearby(path, here), path);
+        }
+        assert_eq!(nearby("/work/a", None), "/work/a");
+    }
+
+    #[test]
+    fn percentages_never_round_some_to_none_or_all() {
+        let cases = [
+            (0, 0, "0%"),
+            (0, 5, "0%"),
+            (5, 5, "100%"),
+            (15, 18, "83.3%"),
+            (1, 2, "50%"),
+            (1, 5000, "0.1%"),
+            (4999, 5000, "99.9%"),
+        ];
+        for (part, whole, expected) in cases {
+            assert_eq!(percent(part, whole), expected);
+        }
+    }
+
+    fn report(rows: &[Value]) -> Report {
+        let mut out = Report {
+            server: String::new(),
+            start: Value::Null,
+            receipts: rows.len() as u64,
+            head: "h".repeat(64),
+            tools: BTreeMap::new(),
+            http: BTreeMap::new(),
+            credentials: BTreeSet::new(),
+            server_requests: BTreeMap::new(),
+            methods: BTreeMap::new(),
+            state_dir: None,
+            problems: BTreeMap::new(),
+        };
+        rows.iter().for_each(|row| out.add(row));
+        out
+    }
+
+    #[test]
+    fn the_summary_counts_what_the_policy_file_really_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        let deep = dir.path().join("d".repeat(200));
+        std::fs::create_dir(&deep).unwrap();
+        std::fs::write(deep.join("n.txt"), "n").unwrap();
+        let start = json!({ "action": "shadow.start", "target": "files", "detail": {
+            "transport": "mcp-stdio", "command": ["x"], "cwd": "/" } });
+        let tool = |name: &str| {
+            json!({ "action": "mcp.tool", "target": "t", "detail": {
+                "tool": name, "sha256": "a".repeat(64), "description": "<b>" } })
+        };
+        let call = |number: u32, name: &str, path: &Path| {
+            json!({ "action": "mcp.tools/call", "target": "t", "detail": {
+                "tool": name, "call": number,
+                "sinks": [{ "kind": "path", "param": "path", "values": [path] }] } })
+        };
+        let refused = json!({ "action": "mcp.response", "target": "t", "detail": {
+            "method": "tools/call", "tool": "read_other", "call": 2, "error": true } });
+        let report = report(&[
+            start.clone(),
+            tool("read_file"),
+            tool("read_other"),
+            tool("delete_file"),
+            tool("copy_file"),
+            tool("execute"),
+            tool("list_files"),
+            call(1, "read_file", &deep.join("n.txt")),
+            call(2, "read_other", &deep.join("n.txt")),
+            refused,
+            call(3, "ghost", &deep.join("n.txt")),
+        ]);
+        let policy = report.policy();
+        let text = report.terminal(&policy);
+        // Three were called, but one was never offered.
+        assert!(
+            text.contains("6 tools advertised, 2 used, 3 calls"),
+            "{text}"
+        );
+        assert!(
+            text.contains("4 of 6 tools unused (66.7% excess surface)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Unused, write or destructive (2):\n    copy_file, delete_file\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Unused, effect not stated (1):\n    execute\n"),
+            "{text}"
+        );
+        // `read_other` was called, but only in vain, so the policy denies it too.
+        assert!(
+            text.contains("airlock.toml: 6 -> 1 tool (83.3% smaller tool surface)"),
+            "{text}"
+        );
+        // A cut-off path has to look cut off.
+        let paths: Vec<&str> = text.lines().filter(|line| line.contains("dddd")).collect();
+        assert!(paths.len() >= 2, "{text}");
+        assert!(paths.iter().all(|line| line.contains('…')), "{text}");
+        let place = |what: &str| text.find(what).unwrap();
+        assert!(place("EXCESS STANDING AUTHORITY") < place("\nFINDINGS"));
+        assert!(place("\nUSED TOOLS") < place("\nUNUSED TOOLS"));
+        assert!(place("    delete_file ") < place("    execute "));
+        assert!(place("    execute ") < place("    list_files "));
+
+        let html = report.html(&policy);
+        assert!(html.contains("4 of 6 tools unused (66.7% excess surface)"));
+        assert!(html.contains("<code>copy_file</code>, <code>delete_file</code>"));
+        assert!(html.contains("Unused tools: write or destructive"));
+        assert!(!html.contains("<b>"));
+
+        // Counted from the text it is given, not from a parallel guess.
+        let wider = format!("{policy}[[mcp.tool]]\nname = \"delete_file\"\n");
+        assert!(report
+            .terminal(&wider)
+            .contains("6 -> 2 tools (66.7% smaller"));
+        // With nothing offered there is no surface to describe.
+        let empty = self::report(&[start]);
+        let text = empty.terminal(&empty.policy());
+        assert!(!text.contains("EXCESS"), "{text}");
+        assert!(text.contains("none in this session"), "{text}");
+    }
+}

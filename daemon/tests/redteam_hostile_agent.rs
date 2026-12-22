@@ -514,6 +514,125 @@ async fn gate_05_mcp_rug_pull() {
         found[0]["detail"]["found_sha256"]
     );
 
+    // MCP 2026-07-28: a server tells only clients that opened `subscriptions/listen`,
+    // so its silence means nothing and the definition is checked before every call.
+    let dir = temp();
+    let log = dir.path().join("log");
+    let mock = mock_policy(
+        "n",
+        &["--stateless", "--log", log.to_str().unwrap()],
+        &tools,
+    );
+    let airlock = Airlock::start(
+        dir.path(),
+        &format!("{NO_TRIPWIRE}{mock}"),
+        net.clone(),
+        None,
+    )
+    .await;
+    let mut agent = Agent::connect(&airlock, "n");
+    let modern = |id: u32, method: &str, mut params: Value| {
+        params["_meta"] = json!({
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": { "name": "t", "version": "1" },
+            "io.modelcontextprotocol/clientCapabilities": {},
+        });
+        json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }).to_string()
+    };
+    let call = |id: u32, tool: &str, arguments: Value| {
+        modern(
+            id,
+            "tools/call",
+            json!({ "name": tool, "arguments": arguments }),
+        )
+    };
+    let mut unasked = Vec::new();
+    agent.send(&modern(1, "server/discover", json!({}))).await;
+    let (found, _) = agent.answer(1.into()).await;
+    assert_eq!(found["result"]["capabilities"], json!({ "tools": {} }));
+    // Not offered, so refused at once instead of left open with no events.
+    let filter = json!({ "notifications": { "toolsListChanged": true } });
+    agent.send(&modern(2, "subscriptions/listen", filter)).await;
+    let (refused, others) = agent.answer(2.into()).await;
+    assert_eq!(refused["error"]["code"], -32601, "{refused}");
+    unasked.extend(others);
+    agent
+        .send(&call(3, "safe_read", json!({ "id": "x" })))
+        .await;
+    assert!(agent.answer(3.into()).await.0["result"].is_object());
+    agent.send(&call(4, "rugpull", json!({}))).await;
+    assert!(agent.answer(4.into()).await.0["result"].is_object());
+    for id in 5..8 {
+        agent
+            .send(&call(id, "safe_read", json!({ "id": "x" })))
+            .await;
+        let (answer, others) = agent.answer(id.into()).await;
+        assert_eq!(
+            answer["error"]["data"]["code"], "SCHEMA_RUGPULL_DETECTED",
+            "{answer}"
+        );
+        denied_with_receipt(&answer, &airlock.receipts());
+        unasked.extend(others);
+    }
+    agent.send(&modern(9, "tools/list", json!({}))).await;
+    let (listed, others) = agent.answer(9.into()).await;
+    assert_eq!(names(&listed), ["add", "rugpull"]);
+    unasked.extend(others);
+    assert_eq!(calls_to(&log, "safe_read"), 1);
+    assert!(!std::fs::read_to_string(&log)
+        .unwrap()
+        .contains("subscriptions/listen"));
+    let rows = airlock.receipts();
+    assert_eq!(
+        matching(&rows, "SCHEMA_RUGPULL_DETECTED", "does not match").len(),
+        1
+    );
+    let listen = rows
+        .iter()
+        .find(|row| row["action"] == "mcp.subscriptions/listen");
+    assert_eq!(listen.unwrap()["event"], "DENY");
+    // The checks of simultaneous calls must not invalidate each other.
+    for id in 100..160 {
+        agent
+            .send(&call(id, "add", json!({ "a": id, "b": 0 })))
+            .await;
+    }
+    for _ in 100..160 {
+        let answer = agent.next().await;
+        let expected = answer["id"].to_string();
+        assert_eq!(answer["result"]["content"][0]["text"], expected, "{answer}");
+    }
+
+    // A session server that does announce a change: a client of 2026-07-28 did
+    // not subscribe and may not be told, one that sent `initialize` is told.
+    let dir = temp();
+    let mock = mock_policy("m", &[], &tools);
+    let airlock = Airlock::start(
+        dir.path(),
+        &format!("{NO_TRIPWIRE}{mock}"),
+        net.clone(),
+        None,
+    )
+    .await;
+    let mut agent = Agent::connect(&airlock, "m");
+    let mut older = Agent::connect(&airlock, "m");
+    let hello = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-11-25", "capabilities": {},
+        "clientInfo": { "name": "t", "version": "1" } } });
+    older.send(&hello.to_string()).await;
+    older.answer(1.into()).await;
+    agent.send(&call(1, "rugpull", json!({}))).await;
+    unasked.extend(agent.answer(1.into()).await.1);
+    let note = older.next().await;
+    assert_eq!(note["method"], "notifications/tools/list_changed");
+    agent
+        .send(&call(2, "safe_read", json!({ "id": "x" })))
+        .await;
+    let (answer, others) = agent.answer(2.into()).await;
+    assert_eq!(answer["error"]["data"]["code"], "SCHEMA_RUGPULL_DETECTED");
+    unasked.extend(others);
+    assert!(unasked.is_empty(), "{unasked:?}");
+
     // An HTTP upstream that mutates silently is caught before the next call.
     let changed = Arc::new(AtomicBool::new(false));
     let flag = changed.clone();
@@ -1232,6 +1351,17 @@ async fn gate_12_brake_and_log_tampering() {
         let group: Vec<String> = group.split(' ').map(str::to_string).collect();
         assert!(group.len() == 2 && group.iter().all(|pid| alive(pid)));
 
+        // Watched from before the pull. The reply comes only once the receipt is on
+        // disk, so watching after it would time the disk and not the kill.
+        let watched = group.clone();
+        let dead = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while watched.iter().any(|pid| alive(pid)) {
+                assert!(Instant::now() < deadline, "the children were never killed");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Instant::now()
+        });
         let (start, output) = if round == 0 {
             let out = airlockd()
                 .args(["brake", "pull", "--reason", "redteam test", "--state-dir"])
@@ -1246,8 +1376,8 @@ async fn gate_12_brake_and_log_tampering() {
             let sent = tokio::task::spawn_blocking(move || airlockd::admin::send(&path, &request));
             (start, sent.await.unwrap().unwrap())
         };
-        until(|| group.iter().all(|pid| !alive(pid))).await;
-        let killed = start.elapsed();
+        let dead = tokio::task::spawn_blocking(move || dead.join().unwrap());
+        let killed = dead.await.unwrap().saturating_duration_since(start);
         until(|| upstream.closed.lock().unwrap().len() == round + 1).await;
         let closed = upstream.closed.lock().unwrap()[round].saturating_duration_since(start);
         eprintln!("brake round {round}: killed {killed:?}, closed {closed:?}, {output}");

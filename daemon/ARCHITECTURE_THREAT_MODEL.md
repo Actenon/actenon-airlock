@@ -146,7 +146,7 @@ Each row is a gate in `tests/redteam_hostile_agent.rs`, run in CI.
 | 2 | Redirect SSRF | The client has no redirect support; any 3xx becomes a denial | none known |
 | 3 | Browser / origin hijack | Loopback bind, exact `Host`, any `Origin` rejected, 256-bit bearer token compared in constant time. These refusals never count towards the tripwire, so a web page cannot halt the agent | A same-UID process can read the token. After 60 such refusals in a minute they are counted, not individually recorded |
 | 4 | Symlink swap, dotfile escape | Component-by-component no-follow descriptor walk; regular files with one link only; control-file denylist by name and by inode | Path arguments sent to a *third-party* MCP server are checked, but that server opens the file itself, so a race remains. Use the built-in file tools to close it. A path guard accepts a directory only with `directory = true`. The tool can then reach everything inside it, including links and control files that airlockd would refuse by name. The starter policy sets this where a directory was observed |
-| 5 | MCP rug pull | SHA-256 pin over `(name, description, inputSchema)`; re-verified on `list_changed`, on every agent `tools/list`, and before every call to an HTTP upstream; quarantine lasts until restart; unpinned tool fields never reach the agent | A server that keeps its schema but changes its *behaviour* is not detectable by schema pinning. A stdio server that changes silently is noticed at the next `tools/list`; until then the agent still sees only the approved text |
+| 5 | MCP rug pull | SHA-256 pin over `(name, description, inputSchema)`; re-verified on `list_changed`, on every agent `tools/list`, and before every call to an HTTP upstream or to a stdio server without `initialize` (MCP `2026-07-28`), which may announce changes only to subscribers; quarantine lasts until restart; unpinned tool fields never reach the agent | A server that keeps its schema but changes its *behaviour* is not detectable by schema pinning. A server can still change between the check and the call. A stdio server of an earlier protocol version that changes silently is noticed at the next `tools/list`; until then the agent still sees only the approved text |
 | 6 | JSON-RPC / MCP smuggling | Strict parser, no batches, header/body equality including the Base64 sentinel form, no unknown arguments, reserialisation, default-deny for server-to-client requests **including those embedded in `2026-07-28` `InputRequiredResult`** | none known |
 | 7 | JSON-RPC ID collision (CVE-2026-25536) | Upstream IDs are proxy-owned monotonic integers bound to `(session, client, original id)` | none known |
 | 8 | Budget race | One SQLite `BEGIN IMMEDIATE` transaction covers check and reserve; integer minor units | none known |
@@ -175,6 +175,10 @@ Each row is a gate in `tests/redteam_hostile_agent.rs`, run in CI.
   stdio or the MCP socket, and only while exactly one agent is attached.
 - **MCP over HTTP** issues no session ID and offers no server push, so clients do
   not receive `list_changed`. Enforcement does not depend on it.
+- **`subscriptions/listen`** (MCP `2026-07-28`) is not offered and is refused with a
+  receipt, so such a client learns of a change when a call is refused or it lists
+  the tools again. airlockd does not subscribe upstream either: it fetches the tool
+  list before each call instead, which costs one extra request per call.
 - **Progress updates** reach the agent over stdio or the MCP socket, from stdio
   servers only. They are rebuilt, scrubbed and limited to 1,000 per call. A secret
   split across several updates would not be recognised.
@@ -183,6 +187,8 @@ Each row is a gate in `tests/redteam_hostile_agent.rs`, run in CI.
 - **The starter policy guesses.** It decides read or write from the tool's name, and
   the directory a relative path belongs to from the other arguments. It ignores
   calls that failed. Review it before relying on it.
+- **The shadow report** calls a tool unused if it was not called in that session. It
+  groups tools by name and by the server's own hints, and tests neither.
 - **Shadow mode** cannot search compressed HTTP bodies or `CONNECT` tunnels for
   credentials, and says so in the log. Its credential detection is pattern
   matching and misses unknown formats.

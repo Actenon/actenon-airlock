@@ -45,12 +45,31 @@ pub struct Session {
 
 #[derive(Default)]
 struct Pins {
-    /// True until the current list has been fetched and compared.
-    stale: bool,
+    /// Counts every reason to doubt the list: a new link or an announced change.
+    doubts: u64,
+    /// The doubts that a fetch begun after them has settled.
+    settled: u64,
+    /// The number of fetches begun, and the latest of them to succeed.
+    begun: u64,
+    checked: u64,
     /// Tools whose live definition matches the pin.
     verified: BTreeMap<String, Value>,
     /// Tools that ever differed from their pin. Cleared only by a restart.
     quarantined: BTreeSet<String>,
+}
+
+impl Pins {
+    fn stale(&self) -> bool {
+        self.doubts != self.settled
+    }
+}
+
+/// An agent connection that airlockd can push messages to.
+struct Agent {
+    sender: mpsc::UnboundedSender<Value>,
+    /// It sent `initialize`. Later protocol versions forbid messages that the
+    /// client did not subscribe to.
+    initialized: bool,
 }
 
 pub struct McpServer {
@@ -61,7 +80,7 @@ pub struct McpServer {
     pins: Mutex<Pins>,
     refreshing: tokio::sync::Mutex<()>,
     internal_id: AtomicU64,
-    agents: Mutex<HashMap<String, mpsc::UnboundedSender<Value>>>,
+    agents: Mutex<HashMap<String, Agent>>,
     /// Permitted server-to-client requests: proxy ID to (session, upstream ID).
     asked: Mutex<HashMap<String, (String, Value)>>,
 }
@@ -74,7 +93,7 @@ impl McpServer {
             me: me.clone(),
             link: tokio::sync::Mutex::default(),
             pins: Mutex::new(Pins {
-                stale: true,
+                doubts: 1,
                 ..Pins::default()
             }),
             refreshing: tokio::sync::Mutex::default(),
@@ -94,7 +113,11 @@ impl McpServer {
 
     /// Subscribes a streaming session to messages airlockd originates.
     pub fn attach(&self, session: &Session, sender: mpsc::UnboundedSender<Value>) {
-        lock(&self.agents).insert(session.id.clone(), sender);
+        let agent = Agent {
+            sender,
+            initialized: false,
+        };
+        lock(&self.agents).insert(session.id.clone(), agent);
     }
 
     pub fn detach(&self, session: &Session) {
@@ -166,6 +189,9 @@ impl McpServer {
         };
         match method {
             "initialize" => {
+                if let Some(agent) = lock(&self.agents).get_mut(&session.id) {
+                    agent.initialized = true;
+                }
                 let asked = params.get("protocolVersion").and_then(Value::as_str);
                 let version = asked
                     .filter(|version| SESSION_VERSIONS.contains(version))
@@ -219,10 +245,7 @@ impl McpServer {
     }
 
     async fn list_tools(self: &Arc<Self>) -> Result<Vec<Value>> {
-        if !self.config.builtin {
-            lock(&self.pins).stale = true;
-        }
-        self.ready().await?;
+        self.ready(true).await?;
         Ok(lock(&self.pins).verified.values().cloned().collect())
     }
 
@@ -262,7 +285,7 @@ impl McpServer {
             .iter()
             .find(|tool| tool.name == name)
             .ok_or_else(|| refuse(Error::new("TOOL_DENIED", "tool is not allowed by policy")))?;
-        let link = self.ready().await.map_err(refuse)?;
+        let link = self.ready(false).await.map_err(refuse)?;
         let schema = self.verified_schema(&name).map_err(refuse)?;
         let prepare = || -> Result<(Value, u64, Vec<_>)> {
             Validator::new(&schema, tool.allow_unknown_fields).check(&arguments)?;
@@ -357,7 +380,7 @@ impl McpServer {
         let refuse = |problem: Error| self.core.deny(&action, &target, problem, detail.clone());
         self.core.brake.check().map_err(refuse)?;
         self.core.check_no_secret(&raw).map_err(refuse)?;
-        let link = self.ready().await.map_err(refuse)?;
+        let link = self.ready(false).await.map_err(refuse)?;
         let progress = self.progress_to(session, params.remove("_meta"));
         let charge = Charge::default();
         let call = Call {
@@ -391,7 +414,7 @@ impl McpServer {
         let valid = token.is_i64()
             || token.is_u64()
             || token.as_str().is_some_and(|token| token.len() <= 256);
-        let agent = lock(&self.agents).get(&session.id)?.clone();
+        let agent = lock(&self.agents).get(&session.id)?.sender.clone();
         valid.then(|| ProgressTo::new(token, agent))
     }
 
@@ -438,7 +461,7 @@ impl McpServer {
                 "tool '{name}' changed after it was approved and is quarantined"
             );
         }
-        let tool = pins.verified.get(name).filter(|_| !pins.stale);
+        let tool = pins.verified.get(name).filter(|_| !pins.stale());
         let Some(tool) = tool else {
             crate::fail!("TOOL_UNAVAILABLE", "the server does not offer '{name}'");
         };
@@ -552,9 +575,11 @@ impl McpServer {
     }
 
     /// Returns a live link with verified pins; `None` for the built-in server.
-    async fn ready(self: &Arc<Self>) -> Result<Option<Arc<Link>>> {
+    async fn ready(self: &Arc<Self>, recheck: bool) -> Result<Option<Arc<Link>>> {
         if self.config.builtin {
             self.compare(&builtin::tools());
+            let mut pins = lock(&self.pins);
+            pins.settled = pins.doubts;
             return Ok(None);
         }
         let me = self.clone();
@@ -562,11 +587,8 @@ impl McpServer {
             .brake
             .run(async move {
                 let link = me.connect().await?;
-                if matches!(*link, Link::Http(_)) {
-                    // No push channel is held open, so check before every use.
-                    lock(&me.pins).stale = true;
-                }
-                me.refresh(&link).await?;
+                me.refresh(&link, recheck || !link.announces_changes())
+                    .await?;
                 Ok(Some(link))
             })
             .await?
@@ -578,7 +600,7 @@ impl McpServer {
             return Ok(link.clone());
         }
         *slot = None;
-        lock(&self.pins).stale = true;
+        lock(&self.pins).doubts += 1;
         let owner = self.me.clone();
         let link = match &self.config.url {
             Some(url) => {
@@ -657,30 +679,32 @@ impl McpServer {
             .ok_or_else(|| Error::new("UPSTREAM_ERROR", format!("the server refused {method}")))
     }
 
-    /// Fetches the tool list and compares it with the pins, if it may have changed.
-    async fn refresh(&self, link: &Link) -> Result<()> {
+    /// Fetches the tool list and compares it with the pins if it may have changed,
+    /// or in any case with `recheck`. Checks are counted rather than flagged, so
+    /// that simultaneous calls do not invalidate each other's.
+    async fn refresh(&self, link: &Link, recheck: bool) -> Result<()> {
+        // A fetch that is already under way may be too old for this caller.
+        let wanted = lock(&self.pins).begun + u64::from(recheck);
         let _one = self.refreshing.lock().await;
         for _ in 0..3 {
-            {
+            let (doubts, number) = {
                 let mut pins = lock(&self.pins);
-                if !pins.stale {
+                if !pins.stale() && (!recheck || pins.checked >= wanted) {
                     return Ok(());
                 }
-                // Cleared first, so a change announced during the fetch is not lost.
-                pins.stale = false;
-            }
+                pins.begun += 1;
+                // Read first, so a change announced during the fetch is not lost.
+                (pins.doubts, pins.begun)
+            };
             let fetch = tokio::time::timeout(HANDSHAKE_TIMEOUT, self.fetch_tools(link)).await;
-            let fetched =
-                fetch.unwrap_or_else(|_| Err(Error::new("UPSTREAM_ERROR", "tools/list timed out")));
-            match fetched {
-                Ok(tools) => self.compare(&tools),
-                Err(problem) => {
-                    lock(&self.pins).stale = true;
-                    return Err(problem);
-                }
-            }
+            let tools = fetch
+                .unwrap_or_else(|_| Err(Error::new("UPSTREAM_ERROR", "tools/list timed out")))?;
+            self.compare(&tools);
+            let mut pins = lock(&self.pins);
+            pins.settled = doubts;
+            pins.checked = number;
         }
-        if lock(&self.pins).stale {
+        if lock(&self.pins).stale() {
             crate::fail!(
                 "TOOL_UNAVAILABLE",
                 "the server keeps changing its tool list"
@@ -715,7 +739,6 @@ impl McpServer {
         let mut changed = Vec::new();
         {
             let mut pins = lock(&self.pins);
-            pins.stale = false;
             let mut verified = BTreeMap::new();
             for tool in &self.config.tools {
                 let same_name: Vec<&Value> = found
@@ -759,17 +782,17 @@ impl McpServer {
             return;
         }
         // Set before returning to the reader: no later call can use the old pins.
-        lock(&self.pins).stale = true;
+        lock(&self.pins).doubts += 1;
         if let Some(me) = self.me.upgrade() {
             tokio::spawn(async move {
                 // On failure the pins stay stale, so every call is refused.
-                let _ = me.ready().await;
+                let _ = me.ready(false).await;
                 let note = json!({
                     "jsonrpc": "2.0",
                     "method": "notifications/tools/list_changed",
                 });
-                for agent in lock(&me.agents).values() {
-                    let _ = agent.send(note.clone());
+                for agent in lock(&me.agents).values().filter(|a| a.initialized) {
+                    let _ = agent.sender.send(note.clone());
                 }
             });
         }
@@ -787,7 +810,7 @@ impl McpServer {
             let agents = lock(&self.agents);
             let mut all = agents.iter();
             match (all.next(), all.next()) {
-                (Some((session, sender)), None) => Some((session.clone(), sender.clone())),
+                (Some((session, agent)), None) => Some((session.clone(), agent.sender.clone())),
                 _ => None,
             }
         };

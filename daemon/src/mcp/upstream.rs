@@ -115,6 +115,17 @@ impl Link {
         }
     }
 
+    /// Whether the server says when its tools change. Over HTTP no channel is held
+    /// open for it, and since MCP 2026-07-28 it may only tell clients that
+    /// subscribed. airlockd checks before every use instead, which does not depend
+    /// on the server's honesty.
+    pub fn announces_changes(&self) -> bool {
+        match self {
+            Link::Stdio(link) => !link.stateless.load(Ordering::SeqCst),
+            Link::Http(_) => false,
+        }
+    }
+
     /// Returns the response body, holding `result` or `error`.
     pub async fn request(
         &self,

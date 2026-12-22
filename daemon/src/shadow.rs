@@ -363,6 +363,9 @@ impl Observer {
             "previous_sha256": previous,
             "description": description,
             "parameters": parameters,
+            // The server's own claims, recorded as claims.
+            "read_only_hint": tool["annotations"]["readOnlyHint"].as_bool(),
+            "destructive_hint": tool["annotations"]["destructiveHint"].as_bool(),
         });
         let target = format!("{}/{name}", self.server);
         self.recorder.observe("mcp.tool", &target, detail);
