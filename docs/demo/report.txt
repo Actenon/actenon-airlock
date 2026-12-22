@@ -1,0 +1,49 @@
+SHADOW AUTHORITY REPORT
+  files [mcp-stdio]  18 tools advertised, 3 used, 4 calls, 0 HTTP destinations
+  33 signed receipts, head 59187cd95b5d047a
+
+EXCESS STANDING AUTHORITY
+  15 of 18 tools unused (83.3% excess surface)
+  Unused, write or destructive (7):
+    append_file, copy_file, create_directory, delete_directory, delete_file,
+    edit_file, move_file
+  Generated airlock.toml: 18 -> 3 tools (83.3% smaller tool surface)
+  Guarded paths stay inside: ./project (read and write)
+  Unused: not called in this session. Write, read: from tool names and the
+  server's own hints. airlockd did not run or test the unused tools.
+
+USED TOOLS
+  Write or destructive
+    write_file                     1 call     d2d7876b9123
+  Read or metadata
+    list_directory                 1 call     b95e647c3701
+    read_text_file                 2 calls    372334d712c8
+
+UNUSED TOOLS
+  Write or destructive
+    append_file                    unused     7e6b1c182d61
+    copy_file                      unused     b8f30ef1b0ec
+    create_directory               unused     3f985f45ed7f
+    delete_directory               unused     494a2bbdb3c6
+    delete_file                    unused     dcf19639e0a1
+    edit_file                      unused     a2d966662785
+    move_file                      unused     badf2b59348f
+  Read or metadata
+    directory_tree                 unused     2e1fa3753690
+    get_file_info                  unused     fcf43cf97d2c
+    list_allowed_directories       unused     6f355ffa54b8
+    list_directory_with_sizes      unused     d859a9bb9d98
+    read_file                      unused     93464fbcf272
+    read_media_file                unused     ff22493d9a60
+    read_multiple_files            unused     ae64a7d8ad48
+    search_files                   unused     f577ee368217
+
+SINKS
+  path   list_directory  path: ./project
+  path   read_text_file  path: ./project/notes.md
+  path   read_text_file  path: ./project/prices.txt
+  path   write_file  path: ./project/summary.md
+
+Report:  ./.airlock/shadow/1797977263-61f7e7fb/report.html
+Policy:  ./.airlock/shadow/1797977263-61f7e7fb/airlock.toml
+Enforce: airlockd enforce --policy './.airlock/shadow/1797977263-61f7e7fb/airlock.toml' --state-dir './.airlock' --stdio files

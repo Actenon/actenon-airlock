@@ -1,0 +1,1 @@
+{"schema":"airlockd/ledger-head/v1","seq":33,"sha256":"59187cd95b5d047ac5f7b693ce830288063a26c8552c5cf636bd987d71e3eb34","signature":{"algorithm":"EdDSA","encoding":"base64url","key_id":"ed25519-76104794176b","value":"Diesg8E1kUnUfQzTMqEr_rnERN6w7wW8THitblBURHTcpftj4SridWokgNZOxXTly1UfQk-mVhY-q5OCW3V-BA"},"signer_key_id":"ed25519-76104794176b"}
