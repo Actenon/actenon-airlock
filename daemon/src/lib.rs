@@ -1,4 +1,14 @@
 #![forbid(unsafe_code)]
+// A panic in a proxy is a denial of service, so production code may not contain one.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::unreachable
+    )
+)]
 //! airlockd: an out-of-band authority proxy for AI agents.
 //!
 //! Start with `ARCHITECTURE_THREAT_MODEL.md`.

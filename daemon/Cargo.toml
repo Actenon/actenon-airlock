@@ -2,7 +2,7 @@
 name = "airlockd"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.100"
 license = "Apache-2.0"
 description = "Out-of-band MCP and HTTP authority proxy, credential broker, receipt ledger and safety brake for AI agents."
 repository = "https://github.com/Actenon/actenon-airlock"

@@ -320,6 +320,20 @@ pub struct Verification {
     pub rows: Vec<Value>,
 }
 
+/// Reads the log and its anchor as one consistent pair.
+///
+/// Without the writer's lock, a receipt appended between the two reads by a running
+/// daemon would look like a truncated tail. A copied log has no lock file.
+fn snapshot(log: &Path) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+    let guard = File::open(log.with_extension("lock")).ok();
+    if let Some(guard) = &guard {
+        rustix::fs::flock(guard, FlockOperation::LockShared)
+            .map_err(|error| Error::io("ledger lock", error.into()))?;
+    }
+    let bytes = std::fs::read(log).map_err(|error| Error::io("receipt log", error))?;
+    Ok((bytes, std::fs::read(head_path(log)).ok()))
+}
+
 /// Verifies signatures, canonical bytes, sequence numbers and links.
 ///
 /// The result names the first sequence number that is not what it should be.
@@ -328,7 +342,7 @@ pub fn verify_log(
     key: &VerifyingKey,
     expect_head: Option<&str>,
 ) -> Result<Verification> {
-    let bytes = std::fs::read(log).map_err(|error| Error::io("receipt log", error))?;
+    let (bytes, head) = snapshot(log)?;
     let mut out = Verification {
         receipts: 0,
         head_sha256: None,
@@ -363,7 +377,7 @@ pub fn verify_log(
         }
         out.anchored = true;
     }
-    if let Ok(raw) = std::fs::read(head_path(log)) {
+    if let Some(raw) = head {
         match verify_head(&raw, key) {
             Err(problem) => out.broken = Some((seq + 1, problem)),
             Ok((anchor_seq, _)) if anchor_seq > seq => {
@@ -464,6 +478,7 @@ fn verify_head(raw: &[u8], key: &VerifyingKey) -> std::result::Result<(u64, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     fn ledger(dir: &Path) -> Ledger {
         let keys = Keys::load_or_create(dir).unwrap();
@@ -522,6 +537,32 @@ mod tests {
         let unanchored = verify_log(&log, &key, None).unwrap();
         assert!(unanchored.broken.is_none() && !unanchored.anchored);
         assert!(verify_log(&log, &key, Some("00")).unwrap().broken.is_some());
+    }
+
+    #[test]
+    fn a_log_verifies_while_it_is_being_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = filled(dir.path(), 1);
+        let log = dir.path().join(LOG_NAME);
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                filled(dir.path(), 300);
+                done.store(true, Ordering::SeqCst);
+            });
+            // Several readers, so that some read lands between a writer's two steps.
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    while !done.load(Ordering::SeqCst) {
+                        let (bytes, head) = snapshot(&log).unwrap();
+                        let lines = bytes.iter().filter(|byte| **byte == b'\n').count();
+                        let (anchored, _) = verify_head(&head.unwrap(), &key).unwrap();
+                        assert_eq!(anchored, lines as u64);
+                    }
+                });
+            }
+            assert_eq!(verify_log(&log, &key, None).unwrap().broken, None);
+        });
     }
 
     #[test]

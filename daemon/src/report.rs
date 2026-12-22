@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
 
@@ -81,6 +81,20 @@ fn escape(value: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&#39;")
+}
+
+fn usable_root(parents: &[PathBuf]) -> Option<PathBuf> {
+    let (first, rest) = parents.split_first()?;
+    let root = first
+        .ancestors()
+        .find(|ancestor| rest.iter().all(|parent| parent.starts_with(ancestor)))?;
+    let real = root.canonicalize().ok()?;
+    let home = std::env::var_os("HOME").and_then(|home| PathBuf::from(home).canonicalize().ok());
+    // `/`, `/Users`, `/etc` and anything containing the home directory.
+    let too_broad =
+        real.components().count() < 3 || home.is_some_and(|home| home.starts_with(&real));
+    let climbs = root.components().any(|part| part == Component::ParentDir);
+    (!too_broad && !climbs && real.is_dir()).then(|| root.to_path_buf())
 }
 
 /// What the starter policy says about one tool.
@@ -458,7 +472,10 @@ impl Report {
                     guards.push(guard);
                 }
                 "path" => {
-                    let paths = sinks.iter().flat_map(|sink| list(&sink["values"]));
+                    let paths = sinks
+                        .iter()
+                        .flat_map(|sink| list(&sink["values"]))
+                        .collect();
                     let Some(root) = self.common_root(paths) else {
                         return Rule::Disabled(format!(
                             "the paths in {param} share no existing directory narrow enough to be a root"
@@ -517,26 +534,21 @@ impl Report {
         Rule::Allow(guards)
     }
 
-    fn common_root(&self, paths: impl Iterator<Item = String>) -> Option<PathBuf> {
+    /// The narrowest directory holding every observed path, spelled as the agent
+    /// spelled it: `/var/x` and `/private/var/x` can be one directory, but only
+    /// the first will match the agent's next call.
+    fn common_root(&self, paths: Vec<String>) -> Option<PathBuf> {
         let cwd = PathBuf::from(text(&self.start["cwd"]));
-        let mut common: Option<PathBuf> = None;
-        for path in paths {
-            let parent = cwd.join(path).parent()?.canonicalize().ok()?;
-            common = Some(match common {
-                None => parent,
-                Some(known) => known
-                    .ancestors()
-                    .find(|ancestor| parent.starts_with(ancestor))?
-                    .to_path_buf(),
-            });
-        }
-        let root = common?;
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        let home = home.and_then(|home| home.canonicalize().ok());
-        // `/`, `/Users`, `/etc` and anything containing the home directory.
-        let too_broad =
-            root.components().count() < 3 || home.is_some_and(|home| home.starts_with(&root));
-        (!too_broad && root.is_dir()).then_some(root)
+        let parents: Option<Vec<PathBuf>> = paths
+            .iter()
+            .map(|path| Some(cwd.join(path).parent()?.to_path_buf()))
+            .collect();
+        let parents = parents?;
+        let resolved: Option<Vec<PathBuf>> = parents
+            .iter()
+            .map(|path| path.canonicalize().ok())
+            .collect();
+        usable_root(&parents).or_else(|| usable_root(&resolved?))
     }
 
     /// The starter policy. Everything not observed stays denied.

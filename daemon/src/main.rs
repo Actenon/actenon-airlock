@@ -1,4 +1,14 @@
 #![forbid(unsafe_code)]
+// A panic in a proxy is a denial of service, so production code may not contain one.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::unreachable
+    )
+)]
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -12,7 +22,7 @@ use airlockd::listen::{bind_http, bind_unix, Gateway};
 use airlockd::net::Connector;
 use airlockd::policy::Policy;
 use airlockd::report::Report;
-use airlockd::state::{atomic_write, load_public_key};
+use airlockd::state::{atomic_write, effective_uid, load_public_key};
 use airlockd::{admin, shadow};
 use clap::{Args, Parser, Subcommand};
 use rustls::pki_types::pem::PemObject;
@@ -398,6 +408,18 @@ async fn enforce(
             "airlockd: NOT CONTAINED. The agent may run as this user and could bypass airlockd, \
              read its keys or stop it. Set boundary.require_separate_uid for containment."
         );
+    }
+    if !core.vault.is_empty() {
+        let own = effective_uid();
+        for server in &core.policy.servers {
+            if !server.command.is_empty() && server.uid.unwrap_or(own) == own {
+                eprintln!(
+                    "airlockd: WARNING: MCP server '{}' runs as airlockd's own user and could \
+                     read the vault. Set uid and gid for it.",
+                    server.name
+                );
+            }
+        }
     }
     if core.brake.is_halted() {
         eprintln!("airlockd: HALTED. Every call is refused until `airlockd brake reset`.");

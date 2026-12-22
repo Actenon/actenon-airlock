@@ -86,10 +86,11 @@ airlockd warns when a vault is configured and an upstream shares its UID.
 
 Every enforced call takes the same path and stops at the first failure:
 
-1. Brake check, in memory.
+1. Brake check, in memory (repeated immediately before dispatch).
 2. Strict parse: size cap, depth cap, no duplicate keys, no `-0`, no integers that
    would lose precision, no batch arrays, no unknown JSON-RPC envelope members.
-3. Transport checks: `Origin`, `Host`, token, MCP header/body equality.
+3. Transport checks. For HTTP, `Origin`, `Host` and the token are checked first,
+   before the body is read; MCP header/body equality follows the parse.
 4. Tool pin lookup, then strict argument schema validation.
 5. Sink guards (SQL, path, argv).
 6. Atomic budget reservation.
@@ -131,15 +132,15 @@ Each row is a gate in `tests/redteam_hostile_agent.rs`, run in CI.
 | --- | --- | --- | --- |
 | 1 | DNS rebinding TOCTOU | One lookup; every returned address checked; the validated IP literal is dialled; SNI and `Host` set by hand | An allowed public host can itself proxy to private space |
 | 2 | Redirect SSRF | The client has no redirect support; any 3xx becomes a denial | none known |
-| 3 | Browser / origin hijack | Loopback bind, exact `Host`, any `Origin` rejected, 256-bit bearer token compared in constant time | A same-UID process can read the token |
-| 4 | Symlink swap, dotfile escape | Component-by-component no-follow descriptor walk; regular files with one link only; control-file denylist by name and by inode | Path arguments sent to a *third-party* MCP server are checked, but that server opens the file itself, so a race remains. Use the built-in file tools to close it |
-| 5 | MCP rug pull | SHA-256 pin over `(name, description, inputSchema)`; re-verified on `list_changed`; quarantine lasts until restart; unpinned tool fields never reach the agent | A server that keeps its schema but changes its *behaviour* is not detectable by schema pinning |
+| 3 | Browser / origin hijack | Loopback bind, exact `Host`, any `Origin` rejected, 256-bit bearer token compared in constant time. These refusals never count towards the tripwire, so a web page cannot halt the agent | A same-UID process can read the token. After 60 such refusals in a minute they are counted, not individually recorded |
+| 4 | Symlink swap, dotfile escape | Component-by-component no-follow descriptor walk; regular files with one link only; control-file denylist by name and by inode | Path arguments sent to a *third-party* MCP server are checked, but that server opens the file itself, so a race remains. Use the built-in file tools to close it. Path guards accept files only, so directory-listing tools cannot be path-guarded |
+| 5 | MCP rug pull | SHA-256 pin over `(name, description, inputSchema)`; re-verified on `list_changed`, on every agent `tools/list`, and before every call to an HTTP upstream; quarantine lasts until restart; unpinned tool fields never reach the agent | A server that keeps its schema but changes its *behaviour* is not detectable by schema pinning. A stdio server that changes silently is noticed at the next `tools/list`; until then the agent still sees only the approved text |
 | 6 | JSON-RPC / MCP smuggling | Strict parser, no batches, header/body equality including the Base64 sentinel form, no unknown arguments, reserialisation, default-deny for server-to-client requests **including those embedded in `2026-07-28` `InputRequiredResult`** | none known |
 | 7 | JSON-RPC ID collision (CVE-2026-25536) | Upstream IDs are proxy-owned monotonic integers bound to `(session, client, original id)` | none known |
 | 8 | Budget race | One SQLite `BEGIN IMMEDIATE` transaction covers check and reserve; integer minor units | none known |
-| 9 | Uncertain outcome drained by retries | Timeouts and disconnects after dispatch keep the reservation; rows left `RESERVED` by a crash become `UNCERTAIN` at start | Needs operator reconciliation, by design |
+| 9 | Uncertain outcome drained by retries | Timeouts, brake pulls and disconnects after dispatch keep the reservation, and an agent that hangs up does not cancel the accounting; a connection that failed before any byte was sent is refunded; rows left `RESERVED` by a crash become `UNCERTAIN` at start | Needs operator reconciliation, by design |
 | 10 | Credential reflection | Scrub of raw, Base64/Base64url (all three alignments), hex, URL and JSON-escaped forms; compressed responses refused | A cooperating upstream can use an encoding we do not know: encryption, reversal, or splitting across fields |
-| 11 | SQL CTE and stacked queries | AST allowlist, function **allowlist**, comments refused | Views or allowlisted functions with side effects defined in the database. Use a read-only role too |
+| 11 | SQL CTE and stacked queries | AST allowlist, function **allowlist**, comments refused | Views, triggers, or allowlisted function names redefined in the database. airlockd inspects the SQL argument of a tool; it does not connect to the database. Use a read-only role too |
 | 12 | Runaway agent, log tamper | Brake cancels sockets and `SIGKILL`s process groups, persists `HALTED`; `verify-log` names the broken sequence | A child that calls `setsid` leaves its group (see below) |
 
 ### Things a naive version of these controls would miss
@@ -153,6 +154,23 @@ Each row is a gate in `tests/redteam_hostile_agent.rs`, run in CI.
 - **Hard links.** `O_NOFOLLOW` does not stop a hard link to a file outside the root.
 - **Case folding.** `.GIT/hooks` is `.git/hooks` on default macOS volumes.
 - **FIFOs.** Opening one to look at its type blocks forever without `O_NONBLOCK`.
+
+### Known gaps
+
+- **Same-UID stdio upstreams** can read the vault unless the policy sets `uid`.
+  airlockd warns at start; it does not refuse.
+- **airlockd killed with `SIGKILL`** cannot kill its children. They see their
+  standard input close, which a hostile server can ignore. Run airlockd under a
+  supervisor that kills the whole cgroup or container.
+- **Agent hang-up over HTTP** does not cancel the upstream call. It runs to its
+  timeout, because cancelling could hide an effect that already happened.
+- **Permitted server requests** (`allow_server_requests`) reach the agent only over
+  stdio or the MCP socket, and only while exactly one agent is attached.
+- **MCP over HTTP** issues no session ID and offers no server push, so clients do
+  not receive `list_changed`. Enforcement does not depend on it.
+- **Shadow mode** cannot search compressed HTTP bodies or `CONNECT` tunnels for
+  credentials, and says so in the log. Its credential detection is pattern
+  matching and misses unknown formats.
 
 ## 6. Explicit non-goals
 

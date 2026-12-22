@@ -363,6 +363,27 @@ mod tests {
     }
 
     #[test]
+    fn a_link_inside_the_root_cannot_reach_a_control_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git/hooks")).unwrap();
+        std::fs::write(dir.path().join(".git/config"), "original").unwrap();
+        // Neither link leaves the root, so confinement alone would allow both.
+        symlink(".git/config", dir.path().join("notes.txt")).unwrap();
+        symlink(".git/hooks", dir.path().join("docs")).unwrap();
+        let root = root(dir.path());
+        for path in ["notes.txt", "docs/pre-commit"] {
+            assert!(root.write(path, b"pwned").is_err(), "{path}");
+            assert!(root.inspect(path, Access::Write).is_err(), "{path}");
+        }
+        assert!(root.read("notes.txt", 100).is_err());
+        assert!(!dir.path().join(".git/hooks/pre-commit").exists());
+        assert_eq!(
+            std::fs::read(dir.path().join(".git/config")).unwrap(),
+            b"original"
+        );
+    }
+
+    #[test]
     fn a_renamed_control_directory_is_caught_by_inode() {
         // Simulates a filesystem alias the name folding does not know.
         let dir = tempfile::tempdir().unwrap();

@@ -510,3 +510,41 @@ pub fn is_dns_name(host: &str) -> bool {
         // An all-digit final label would be read as an IPv4 address.
         && !last.bytes().all(|byte| byte.is_ascii_digit())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_example_policy_loads() {
+        Policy::parse(include_str!("../examples/airlock.toml")).unwrap();
+    }
+
+    #[test]
+    fn unsafe_policies_are_refused() {
+        let route = |extra: &str| {
+            format!(
+                "version = 1\n[[http]]\nname = \"r\"\nmethod = \"GET\"\nhost = \"a.example.com\"\n\
+                 path = \"/x\"\n{extra}"
+            )
+        };
+        Policy::parse(&route("")).unwrap();
+        for bad in [
+            "version = 2".to_string(),
+            "version = 1\nunknown = 1".into(),
+            "version = 1\n[listen]\nhttp = \"0.0.0.0:1\"".into(),
+            "version = 1\n[boundary]\nrequire_separate_uid = true".into(),
+            "version = 1\n[[mcp]]\nname = \"m\"\ncommand = [\"npx\"]".into(),
+            "version = 1\n[[mcp]]\nname = \"m\"\ncommand = [\"/x\"]\n[[mcp.tool]]\nname = \"t\""
+                .into(),
+            route("plaintext = true\ncredential = { secret = \"s\" }"),
+            route("charge = { cost = 5 }"),
+            route("charge = { budget = \"missing\" }"),
+            route("").replace("a.example.com", "*.example.com"),
+            route("").replace("a.example.com", "10.0.0.1"),
+            route("").replace("/x", "/a/../x"),
+        ] {
+            assert!(Policy::parse(&bad).is_err(), "{bad}");
+        }
+    }
+}
