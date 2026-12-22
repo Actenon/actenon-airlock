@@ -252,6 +252,10 @@ pub enum Guard {
         param: String,
         root: String,
         access: Access,
+        /// Also accept a directory. The tool can then reach everything inside it,
+        /// which airlockd does not see.
+        #[serde(default)]
+        directory: bool,
     },
     Argv {
         param: String,

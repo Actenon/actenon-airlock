@@ -361,6 +361,17 @@ impl Core {
         }
     }
 
+    /// Scrubs a message the upstream sent while a call was still running. Returns
+    /// whether it held a vault secret, which is then on record.
+    pub fn scrub_interim(&self, value: Value, action: &str, target: &str) -> (Value, bool) {
+        let (value, hits) = value.scrub(&self.scrubber);
+        if !hits.is_empty() {
+            let entry = |event, outcome| Entry::new(event, outcome, action, target);
+            self.reflection(entry, &hits, true);
+        }
+        (value, !hits.is_empty())
+    }
+
     fn reflection(
         &self,
         entry: impl Fn(Event, &'static str) -> Entry,

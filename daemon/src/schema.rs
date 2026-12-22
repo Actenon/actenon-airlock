@@ -440,6 +440,45 @@ mod tests {
         }
     }
 
+    /// The shapes that the official TypeScript (zod) and Python (pydantic) servers
+    /// publish: `$schema`, optional fields, `anyOf` with null, `default: null`.
+    #[test]
+    fn schemas_as_real_servers_write_them() {
+        let zod = json!({"type": "object", "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "properties": {
+                "path": {"type": "string", "description": "d"},
+                "head": {"type": "integer", "minimum": 0, "maximum": 9007199254740991_i64},
+                "dryRun": {"default": false, "type": "boolean"},
+                "edits": {"type": "array", "minItems": 1, "items": {"type": "object",
+                    "properties": {"oldText": {"type": "string"}}, "required": ["oldText"]}}},
+            "required": ["path"]});
+        let full = json!({"path": "a", "head": 1, "dryRun": true, "edits": [{"oldText": "x"}]});
+        for good in [json!({"path": "a"}), full] {
+            assert!(check(zod.clone(), good.clone()), "{good}");
+        }
+        for bad in [
+            json!({"head": 1}),
+            json!({"path": "a", "head": null}),
+            json!({"path": "a", "head": 9007199254740992_i64}),
+            json!({"path": "a", "edits": []}),
+            json!({"path": "a", "edits": [{"oldText": "x", "regex": true}]}),
+        ] {
+            assert!(!check(zod.clone(), bad.clone()), "{bad}");
+        }
+        let pydantic = json!({"type": "object", "title": "GitLog", "properties": {
+            "repo_path": {"title": "Repo Path", "type": "string"},
+            "max_count": {"default": 10, "minimum": 1, "type": "integer"},
+            "since": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null}},
+            "required": ["repo_path"]});
+        for since in [json!(null), json!("yesterday")] {
+            assert!(check(
+                pydantic.clone(),
+                json!({"repo_path": "r", "since": since})
+            ));
+        }
+        assert!(!check(pydantic, json!({"repo_path": "r", "since": 5})));
+    }
+
     #[test]
     fn unsupported_or_broken_schemas_fail_closed() {
         for schema in [

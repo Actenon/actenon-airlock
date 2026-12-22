@@ -168,8 +168,9 @@ struct Observer {
     recorder: Arc<Recorder>,
     server: String,
     buffers: HashMap<u64, Vec<u8>>,
-    /// Client request ID to method and tool.
-    pending: HashMap<String, (String, String)>,
+    /// Client request ID to method, tool and call number.
+    pending: HashMap<String, (String, String, u64)>,
+    calls: u64,
     pins: HashMap<String, String>,
 }
 
@@ -184,6 +185,7 @@ impl Observer {
             server: server.to_string(),
             buffers: HashMap::new(),
             pending: HashMap::new(),
+            calls: 0,
             pins: HashMap::new(),
         };
         (sender, std::thread::spawn(move || observer.run(receiver)))
@@ -279,9 +281,12 @@ impl Observer {
             return;
         };
         let tool = message["params"]["name"].as_str().unwrap_or("");
+        if method == "tools/call" {
+            self.calls += 1;
+        }
         if let Some(id) = message.get("id") {
-            self.pending
-                .insert(id.to_string(), (method.to_string(), tool.to_string()));
+            let asked = (method.to_string(), tool.to_string(), self.calls);
+            self.pending.insert(id.to_string(), asked);
         }
         if method == "tools/call" {
             let arguments = message["params"].get("arguments").cloned();
@@ -289,6 +294,7 @@ impl Observer {
             let target = format!("{}/{tool}", self.server);
             let mut detail = describe_arguments(&arguments);
             detail["tool"] = tool.into();
+            detail["call"] = self.calls.into();
             self.recorder.observe("mcp.tools/call", &target, detail);
         } else if message.get("id").is_some() {
             let detail = json!({ "method": method });
@@ -304,7 +310,7 @@ impl Observer {
             return;
         }
         let id = message["id"].to_string();
-        let (method, tool) = self.pending.remove(&id).unwrap_or_default();
+        let (method, tool, call) = self.pending.remove(&id).unwrap_or_default();
         let result = &message["result"];
         for request in result["inputRequests"].as_object().into_iter().flatten() {
             self.server_request(request.1["method"].as_str().unwrap_or("?"));
@@ -316,13 +322,16 @@ impl Observer {
         }
         let mut kinds = BTreeSet::new();
         redact(message.clone(), &mut kinds, false);
-        if method == "tools/call" || !kinds.is_empty() {
+        let error = message.get("error").is_some() || result["isError"] == true;
+        let called = method == "tools/call";
+        if called || !kinds.is_empty() || (error && !method.is_empty()) {
             let detail = json!({
                 "method": method,
                 "tool": tool,
+                "call": called.then_some(call),
                 "bytes": bytes,
                 "credentials": kinds,
-                "error": message.get("error").is_some() || result["isError"] == true,
+                "error": error,
             });
             let target = format!("{}/{tool}", self.server);
             self.recorder.observe("mcp.response", &target, detail);

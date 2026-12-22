@@ -53,12 +53,13 @@ ExecStart=/usr/local/bin/airlockd enforce --policy /etc/airlockd/airlock.toml --
 ## Stop
 
 ```sh
-airlockd brake pull --reason "what I saw"   # abort requests, SIGKILL children, stay halted
+airlockd brake pull          # abort requests, SIGKILL children, stay halted
 airlockd brake status
 airlockd brake reset --reason "what I checked"
 ```
 
 `pull` also works when the daemon is not running, and the halt survives restarts.
+Add `--reason "what I saw"` to put a note on the receipt.
 
 ## Check the evidence
 

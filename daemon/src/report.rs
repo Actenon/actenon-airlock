@@ -16,7 +16,21 @@ struct Tool {
     pins: Vec<String>,
     description: String,
     calls: Vec<Value>,
-    errors: usize,
+    /// Numbers of the calls that failed or that the server refused.
+    failed: BTreeSet<u64>,
+}
+
+impl Tool {
+    fn has_failed(&self, call: &Value) -> bool {
+        call["call"]
+            .as_u64()
+            .is_some_and(|number| self.failed.contains(&number))
+    }
+
+    /// Only these may shape the policy: a refused attempt is not normal use.
+    fn successes(&self) -> impl Iterator<Item = &Value> {
+        self.calls.iter().filter(|call| !self.has_failed(call))
+    }
 }
 
 #[derive(Default)]
@@ -28,7 +42,7 @@ struct Destination {
 }
 
 /// (method, host, port, path)
-type Place = (String, String, u16, String);
+type Route = (String, String, u16, String);
 
 pub struct Report {
     server: String,
@@ -36,11 +50,13 @@ pub struct Report {
     receipts: u64,
     head: String,
     tools: BTreeMap<String, Tool>,
-    http: BTreeMap<Place, Destination>,
+    http: BTreeMap<Route, Destination>,
     /// (where, kind) of credential-shaped values.
     credentials: BTreeSet<(String, String)>,
     server_requests: BTreeMap<String, usize>,
-    methods: BTreeSet<String>,
+    /// Method to (requests, refusals).
+    methods: BTreeMap<String, (usize, usize)>,
+    state_dir: Option<PathBuf>,
     problems: BTreeMap<(String, String), usize>,
 }
 
@@ -68,10 +84,15 @@ fn quote_all<'a>(values: impl IntoIterator<Item = &'a String>) -> String {
 
 /// Text safe to place after `#` in a comment.
 fn comment(value: &str) -> String {
-    let one_line = value
+    let mut one_line = value
         .chars()
         .map(|ch| if ch.is_control() { ' ' } else { ch });
-    one_line.take(160).collect()
+    let mut out: String = one_line.by_ref().take(160).collect();
+    // Without a mark, a cut-off path reads as a different, broader path.
+    if one_line.next().is_some() {
+        out.push('…');
+    }
+    out
 }
 
 fn escape(value: &str) -> String {
@@ -83,24 +104,59 @@ fn escape(value: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-fn usable_root(parents: &[PathBuf]) -> Option<PathBuf> {
-    let (first, rest) = parents.split_first()?;
+/// Whether a tool's name suggests it changes things.
+fn sounds_like_writing(name: &str) -> bool {
+    let anywhere = [
+        "write", "create", "edit", "delete", "remove", "move", "rename", "update", "append",
+        "save", "put", "mkdir", "patch", "copy", "insert", "replace",
+    ];
+    // Short enough to appear inside unrelated words, so matched whole.
+    let whole = [
+        "add", "commit", "checkout", "reset", "init", "clone", "merge", "stash", "set", "touch",
+    ];
+    let lower = name.to_ascii_lowercase();
+    anywhere.iter().any(|word| lower.contains(word))
+        || lower
+            .split(|ch: char| !ch.is_ascii_alphanumeric())
+            .any(|word| whole.contains(&word))
+}
+
+fn makes_directories(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("mkdir")
+        || (lower.contains("create") && (lower.contains("dir") || lower.contains("folder")))
+}
+
+fn usable_root(places: &[PathBuf], state_dir: Option<&Path>) -> Option<PathBuf> {
+    let (first, rest) = places.split_first()?;
     let root = first
         .ancestors()
-        .find(|ancestor| rest.iter().all(|parent| parent.starts_with(ancestor)))?;
+        .find(|ancestor| rest.iter().all(|place| place.starts_with(ancestor)))?;
     let real = root.canonicalize().ok()?;
     let home = std::env::var_os("HOME").and_then(|home| PathBuf::from(home).canonicalize().ok());
     // `/`, `/Users`, `/etc` and anything containing the home directory.
     let too_broad =
         real.components().count() < 3 || home.is_some_and(|home| home.starts_with(&real));
+    // `enforce` refuses to start if a root can reach its own keys and log.
+    let holds_state =
+        state_dir.is_some_and(|state| state.starts_with(&real) || real.starts_with(state));
     let climbs = root.components().any(|part| part == Component::ParentDir);
-    (!too_broad && !climbs && real.is_dir()).then(|| root.to_path_buf())
+    (!too_broad && !holds_state && !climbs && real.is_dir()).then(|| root.to_path_buf())
 }
 
 /// What the starter policy says about one tool.
 enum Rule {
     Allow(Vec<String>),
     Disabled(String),
+}
+
+/// Where one observed path led.
+struct Place {
+    /// The directory a root would have to be, or hold.
+    holder: PathBuf,
+    relative: bool,
+    directory: bool,
+    climbs: bool,
 }
 
 struct Root {
@@ -125,7 +181,12 @@ impl Report {
             http: BTreeMap::new(),
             credentials: BTreeSet::new(),
             server_requests: BTreeMap::new(),
-            methods: BTreeSet::new(),
+            methods: BTreeMap::new(),
+            // A run lives in <state>/shadow/<run>.
+            state_dir: run
+                .canonicalize()
+                .ok()
+                .and_then(|run| Some(run.parent()?.parent()?.to_path_buf())),
             problems: BTreeMap::new(),
         };
         for row in &log.rows {
@@ -164,10 +225,15 @@ impl Report {
                 tool.calls.push(detail.clone());
             }
             "mcp.response" if detail["error"] == true => {
-                self.tools.entry(text(&detail["tool"])).or_default().errors += 1;
+                if detail["method"] == "tools/call" {
+                    let tool = self.tools.entry(text(&detail["tool"])).or_default();
+                    tool.failed.extend(detail["call"].as_u64());
+                } else {
+                    self.methods.entry(text(&detail["method"])).or_default().1 += 1;
+                }
             }
             "mcp.method" => {
-                self.methods.insert(text(&detail["method"]));
+                self.methods.entry(text(&detail["method"])).or_default().0 += 1;
             }
             "mcp.server_request" => {
                 *self
@@ -196,6 +262,10 @@ impl Report {
         }
     }
 
+    fn advertised(&self) -> usize {
+        self.tools.values().filter(|t| !t.pins.is_empty()).count()
+    }
+
     fn calls(&self) -> usize {
         self.tools.values().map(|tool| tool.calls.len()).sum()
     }
@@ -204,14 +274,17 @@ impl Report {
     fn sinks(&self) -> Vec<(String, String, String)> {
         let mut out = BTreeSet::new();
         for (name, tool) in &self.tools {
-            for sink in tool
-                .calls
-                .iter()
-                .flat_map(|c| c["sinks"].as_array())
-                .flatten()
-            {
+            let sinks = tool.calls.iter().flat_map(|call| {
+                let failed = tool.has_failed(call);
+                let sinks = call["sinks"].as_array().into_iter().flatten();
+                sinks.map(move |sink| (sink, failed))
+            });
+            for (sink, failed) in sinks {
                 let kind = text(&sink["kind"]);
-                let param = text(&sink["param"]);
+                let mut param = text(&sink["param"]);
+                if failed {
+                    param.push_str(" (failed)");
+                }
                 let what = match kind.as_str() {
                     "sql" => {
                         let mut parts = list(&sink["verbs"]);
@@ -241,6 +314,11 @@ impl Report {
             }
             if tool.pins.is_empty() {
                 out.push(format!("tool '{name}' was called but never advertised"));
+            } else if !tool.failed.is_empty() {
+                out.push(format!(
+                    "{} call(s) to '{name}' failed; the starter policy ignores them",
+                    tool.failed.len()
+                ));
             }
         }
         for (method, count) in &self.server_requests {
@@ -277,7 +355,7 @@ impl Report {
             "  {} [{}]  {} tools advertised, {used} used, {} calls, {} HTTP destinations",
             comment(&self.server),
             text(&self.start["transport"]),
-            self.tools.len(),
+            self.advertised(),
             self.calls(),
             self.http.len(),
         );
@@ -292,6 +370,7 @@ impl Report {
             for (name, tool) in &self.tools {
                 let calls = match tool.calls.len() {
                     0 => "unused".to_string(),
+                    1 => "1 call".to_string(),
                     count => format!("{count} calls"),
                 };
                 let pin = tool.pins.last().map_or("", |pin| &pin[..pin.len().min(12)]);
@@ -333,7 +412,7 @@ impl Report {
              Head <code>{}</code></p>",
             escape(&self.server),
             escape(&text(&self.start["transport"])),
-            self.tools.len(),
+            self.advertised(),
             self.calls(),
             self.http.len(),
             self.receipts,
@@ -372,7 +451,7 @@ impl Report {
             vec![
                 name.clone(),
                 tool.calls.len().to_string(),
-                tool.errors.to_string(),
+                tool.failed.len().to_string(),
                 tool.pins.join(" then "),
                 tool.description.clone(),
             ]
@@ -426,14 +505,21 @@ impl Report {
         if tool.pins.len() != 1 {
             return Rule::Disabled("its definition changed or was never advertised".into());
         }
+        if tool.successes().next().is_none() {
+            return Rule::Disabled("every observed call failed or was refused".into());
+        }
         let mut params: BTreeMap<String, Vec<&Value>> = BTreeMap::new();
-        for sink in tool
-            .calls
-            .iter()
-            .flat_map(|c| c["sinks"].as_array())
-            .flatten()
-        {
-            params.entry(text(&sink["param"])).or_default().push(sink);
+        let mut places: BTreeMap<String, Vec<Place>> = BTreeMap::new();
+        for call in tool.successes() {
+            let sinks: Vec<&Value> = call["sinks"].as_array().into_iter().flatten().collect();
+            for sink in &sinks {
+                let param = text(&sink["param"]);
+                if sink["kind"] == "path" {
+                    let found = self.places(name, sink, &sinks);
+                    places.entry(param.clone()).or_default().extend(found);
+                }
+                params.entry(param).or_default().push(sink);
+            }
         }
         let mut guards = Vec::new();
         for (param, sinks) in params {
@@ -441,6 +527,10 @@ impl Report {
             if kinds.len() != 1 {
                 return Rule::Disabled(format!("'{param}' was used in several different ways"));
             }
+            let places = places.remove(&param).unwrap_or_default();
+            let source = ["source", "src", "from"]
+                .iter()
+                .any(|word| param.to_ascii_lowercase().contains(word));
             let param = quote(&param);
             match kinds.first().map_or("", String::as_str) {
                 "sql" => {
@@ -472,21 +562,15 @@ impl Report {
                     guards.push(guard);
                 }
                 "path" => {
-                    let paths = sinks
-                        .iter()
-                        .flat_map(|sink| list(&sink["values"]))
-                        .collect();
-                    let Some(root) = self.common_root(paths) else {
+                    let Some((root, directory)) = self.common_root(&places) else {
                         return Rule::Disabled(format!(
-                            "the paths in {param} share no existing directory narrow enough to be a root"
+                            "no single existing directory fits the paths in {param}, or it is too \
+                             broad or holds airlockd's own state"
                         ));
                     };
-                    let words = [
-                        "write", "create", "edit", "delete", "remove", "move", "rename", "update",
-                        "append", "save", "put", "mkdir", "patch",
-                    ];
-                    let lower = name.to_ascii_lowercase();
-                    let write = words.iter().any(|word| lower.contains(word));
+                    // Copying only reads its source; moving also removes it.
+                    let copies = source && name.to_ascii_lowercase().contains("copy");
+                    let write = sounds_like_writing(name) && !copies;
                     let index = roots.iter().position(|known| known.path == root);
                     let index = index.unwrap_or_else(|| {
                         roots.push(Root {
@@ -497,10 +581,17 @@ impl Report {
                     });
                     roots[index].write |= write;
                     let access = if write { "write" } else { "read" };
-                    guards.push(format!(
+                    let mut guard = format!(
                         "kind = \"path\"\nparam = {param}\nroot = \"root-{}\"\naccess = \"{access}\"",
                         index + 1
-                    ));
+                    );
+                    if directory {
+                        guard.push_str(
+                            "\n# Given a directory, this tool can reach everything inside it.\n\
+                             directory = true",
+                        );
+                    }
+                    guards.push(guard);
                 }
                 "shell" => {
                     let commands: Option<BTreeSet<String>> = sinks
@@ -534,21 +625,67 @@ impl Report {
         Rule::Allow(guards)
     }
 
-    /// The narrowest directory holding every observed path, spelled as the agent
-    /// spelled it: `/var/x` and `/private/var/x` can be one directory, but only
-    /// the first will match the agent's next call.
-    fn common_root(&self, paths: Vec<String>) -> Option<PathBuf> {
+    /// Where each path in one argument led. `sinks` are all those of the same call.
+    fn places(&self, tool: &str, sink: &Value, sinks: &[&Value]) -> Vec<Place> {
         let cwd = PathBuf::from(text(&self.start["cwd"]));
-        let parents: Option<Vec<PathBuf>> = paths
+        // Collecting the components drops `.` and a trailing slash.
+        let tidy = |path: PathBuf| -> PathBuf { path.components().collect() };
+        // `git_add(repo_path, files)`: a relative path usually belongs to a
+        // directory named in the same call, and otherwise to the working directory.
+        let mut bases: Vec<PathBuf> = sinks
             .iter()
-            .map(|path| Some(cwd.join(path).parent()?.to_path_buf()))
+            .filter(|other| other["kind"] == "path" && other["param"] != sink["param"])
+            .flat_map(|other| list(&other["values"]))
+            .map(|path| tidy(PathBuf::from(path)))
+            .filter(|path| path.is_absolute() && path.is_dir())
             .collect();
-        let parents = parents?;
-        let resolved: Option<Vec<PathBuf>> = parents
-            .iter()
-            .map(|path| path.canonicalize().ok())
-            .collect();
-        usable_root(&parents).or_else(|| usable_root(&resolved?))
+        bases.push(tidy(cwd));
+        let place = |path: String| {
+            let path = PathBuf::from(path);
+            let base = path.is_relative().then(|| {
+                let holds = |base: &&PathBuf| base.join(&path).symlink_metadata().is_ok();
+                bases.iter().find(holds).or(bases.last()).cloned()
+            });
+            let base = base.flatten();
+            let full = tidy(base.clone().unwrap_or_default().join(&path));
+            let directory = full.is_dir();
+            let makes = makes_directories(tool);
+            let holder = if directory && !makes {
+                full
+            } else {
+                full.parent().map(Path::to_path_buf).unwrap_or_default()
+            };
+            Place {
+                // Enforcement reads a relative path from the root, so the root
+                // has to be the directory it was relative to.
+                holder: base.clone().unwrap_or(holder),
+                relative: base.is_some(),
+                directory: directory || makes,
+                climbs: path.components().any(|part| part == Component::ParentDir),
+            }
+        };
+        list(&sink["values"]).into_iter().map(place).collect()
+    }
+
+    /// The narrowest directory holding every observed path, and whether any path
+    /// was itself a directory. It is spelled as the agent spelled it: `/var/x` and
+    /// `/private/var/x` can be one directory, but only the first will match the
+    /// agent's next call.
+    fn common_root(&self, places: &[Place]) -> Option<(PathBuf, bool)> {
+        let given: Vec<PathBuf> = places.iter().map(|place| place.holder.clone()).collect();
+        let resolved: Option<Vec<PathBuf>> =
+            given.iter().map(|path| path.canonicalize().ok()).collect();
+        let resolved = resolved?;
+        let state = self.state_dir.as_deref();
+        let root = usable_root(&given, state).or_else(|| usable_root(&resolved, state))?;
+        let real = root.canonicalize().ok()?;
+        let fits = |(place, holder): (&Place, &PathBuf)| {
+            !place.climbs && (!place.relative || *holder == real)
+        };
+        if !places.iter().zip(&resolved).all(fits) {
+            return None;
+        }
+        Some((root, places.iter().any(|place| place.directory)))
     }
 
     /// The starter policy. Everything not observed stays denied.
@@ -641,8 +778,10 @@ impl Report {
         let methods: Vec<String> = self
             .methods
             .iter()
-            .filter(|method| crate::policy::PASSTHROUGH.contains(&method.as_str()))
-            .cloned()
+            .filter(|(method, (asked, refused))| {
+                asked > refused && crate::policy::PASSTHROUGH.contains(&method.as_str())
+            })
+            .map(|(method, _)| method.clone())
             .collect();
         if !methods.is_empty() {
             let _ = writeln!(out, "allow_methods = {}", quote_all(&methods));

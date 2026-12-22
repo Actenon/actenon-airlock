@@ -151,7 +151,8 @@ enum Shadow {
 enum Brake {
     /// Abort everything in flight, kill child processes and refuse new work.
     Pull {
-        #[arg(long)]
+        // Optional: an emergency stop must not fail over a missing note.
+        #[arg(long, default_value = "not given")]
         reason: String,
     },
     Status,

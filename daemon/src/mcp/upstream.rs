@@ -11,7 +11,7 @@ use http::{HeaderMap, HeaderName, HeaderValue, Method};
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::brake::Registration;
 use crate::canonical::wire_bytes;
@@ -35,6 +35,60 @@ pub struct Caller {
 struct Waiting {
     caller: Caller,
     reply: oneshot::Sender<Map<String, Value>>,
+    progress: Option<ProgressTo>,
+}
+
+/// Enough for any real progress bar, and a bound on what a hostile server can
+/// queue for an agent that is not reading.
+const MAX_PROGRESS: u32 = 1000;
+const MAX_PROGRESS_TEXT: usize = 1024;
+
+/// Where an agent wants progress for one request.
+pub struct ProgressTo {
+    /// The agent's own token. The upstream is given ours instead.
+    token: Value,
+    agent: mpsc::UnboundedSender<Value>,
+    left: u32,
+}
+
+impl ProgressTo {
+    pub fn new(token: Value, agent: mpsc::UnboundedSender<Value>) -> Self {
+        Self {
+            token,
+            agent,
+            left: MAX_PROGRESS,
+        }
+    }
+
+    /// Rebuilds one update from the fields the protocol defines.
+    fn relay(&mut self, server: &McpServer, params: &Map<String, Value>) {
+        if self.left == 0 || !params.get("progress").is_some_and(Value::is_number) {
+            return;
+        }
+        self.left -= 1;
+        let mut found = Map::new();
+        for name in ["progress", "total"] {
+            if let Some(number) = params.get(name).filter(|value| value.is_number()) {
+                found.insert(name.into(), number.clone());
+            }
+        }
+        if let Some(text) = params.get("message").and_then(Value::as_str) {
+            found.insert("message".into(), text.into());
+        }
+        let (mut found, leaked) = server.scrub_progress(Value::Object(found));
+        if leaked {
+            self.left = 0;
+        }
+        // Cut after scrubbing, so that no part of a secret is left at the end.
+        if let Some(text) = found.get("message").and_then(Value::as_str) {
+            let text: String = text.chars().take(MAX_PROGRESS_TEXT).collect();
+            found["message"] = text.into();
+        }
+        found["progressToken"] = self.token.clone();
+        let _ = self.agent.send(json!({
+            "jsonrpc": "2.0", "method": "notifications/progress", "params": found,
+        }));
+    }
 }
 
 /// One request to forward, already validated.
@@ -44,6 +98,8 @@ pub struct Forward {
     pub params: Map<String, Value>,
     /// `Mcp-Param-*` headers, used by HTTP upstreams only.
     pub headers: Vec<(HeaderName, String)>,
+    /// Stdio upstreams only: an HTTP answer is read whole, so nothing is interim.
+    pub progress: Option<ProgressTo>,
 }
 
 pub enum Link {
@@ -276,6 +332,10 @@ impl StdioLink {
             add_meta(&mut forward.params, &self.allowed);
         }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+        if forward.progress.is_some() {
+            let meta = forward.params.entry("_meta").or_insert_with(|| json!({}));
+            meta["progressToken"] = id.into();
+        }
         let (reply, answer) = oneshot::channel();
         {
             let mut waiting = lock(&self.waiting);
@@ -287,6 +347,7 @@ impl StdioLink {
                 Waiting {
                     caller: forward.caller,
                     reply,
+                    progress: forward.progress,
                 },
             );
         }
@@ -337,6 +398,15 @@ async fn read_upstream(
             }
             Ok(Message::Request { id, method, params }) => {
                 server.upstream_request(Some(id), &method, params);
+            }
+            Ok(Message::Notification { method, params }) if method == "notifications/progress" => {
+                let id = params.get("progressToken").and_then(Value::as_u64);
+                let mut waiting = lock(&waiting);
+                // Only for a request still in flight that asked for it.
+                let found = id.and_then(|id| waiting.get_mut(&id));
+                if let Some(to) = found.and_then(|waiting| waiting.progress.as_mut()) {
+                    to.relay(&server, &params);
+                }
             }
             Ok(Message::Notification { method, .. }) => server.upstream_notification(&method),
             Err(error) => server.upstream_garbage(error),

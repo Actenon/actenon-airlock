@@ -17,7 +17,9 @@ use crate::core::{cost_from, Call, Core, Denied, Progress};
 use crate::error::{lock, Error, Result};
 use crate::ledger::{Entry, Event};
 use crate::mcp::http::{body_version, check_param_headers, param_headers, parse_url};
-use crate::mcp::upstream::{capabilities, client_info, Caller, Forward, HttpLink, Link, StdioLink};
+use crate::mcp::upstream::{
+    capabilities, client_info, Caller, Forward, HttpLink, Link, ProgressTo, StdioLink,
+};
 use crate::mcp::{
     builtin, denied, error, method_not_found, result, tool_pin, visible_tool, Message,
     SESSION_VERSION, STATELESS_VERSION, UNSUPPORTED_VERSION,
@@ -172,7 +174,7 @@ impl McpServer {
                     &id,
                     json!({
                         "protocolVersion": version,
-                        "capabilities": { "tools": { "listChanged": session.streaming } },
+                        "capabilities": self.offers(json!({ "listChanged": session.streaming })),
                         "serverInfo": client_info(),
                     }),
                 )
@@ -181,7 +183,7 @@ impl McpServer {
                 &id,
                 cacheable(json!({
                     "supportedVersions": [STATELESS_VERSION, SESSION_VERSION],
-                    "capabilities": { "tools": {} },
+                    "capabilities": self.offers(json!({})),
                     "_meta": { "io.modelcontextprotocol/serverInfo": client_info() },
                 })),
             ),
@@ -286,7 +288,7 @@ impl McpServer {
             timeout: Duration::from_millis(self.config.timeout_ms),
             detail: detail.clone(),
         };
-        params.remove("_meta");
+        let progress = self.progress_to(session, params.remove("_meta"));
         params.insert("name".into(), name.clone().into());
         params.insert("arguments".into(), arguments.clone());
         let forward = Forward {
@@ -294,6 +296,7 @@ impl McpServer {
             method: "tools/call".into(),
             params,
             headers,
+            progress,
         };
         self.run(call, link, forward).await
     }
@@ -355,7 +358,7 @@ impl McpServer {
         self.core.brake.check().map_err(refuse)?;
         self.core.check_no_secret(&raw).map_err(refuse)?;
         let link = self.ready().await.map_err(refuse)?;
-        params.remove("_meta");
+        let progress = self.progress_to(session, params.remove("_meta"));
         let charge = Charge::default();
         let call = Call {
             action: action.clone(),
@@ -371,6 +374,7 @@ impl McpServer {
             method: method.into(),
             params,
             headers: Vec::new(),
+            progress,
         };
         self.run(call, link, forward).await
     }
@@ -380,6 +384,34 @@ impl McpServer {
             session: session.id.clone(),
             client_id: id.clone(),
         }
+    }
+
+    fn progress_to(&self, session: &Session, meta: Option<Value>) -> Option<ProgressTo> {
+        let token = meta?.get("progressToken")?.clone();
+        let valid = token.is_i64()
+            || token.is_u64()
+            || token.as_str().is_some_and(|token| token.len() <= 256);
+        let agent = lock(&self.agents).get(&session.id)?.clone();
+        valid.then(|| ProgressTo::new(token, agent))
+    }
+
+    pub fn scrub_progress(&self, update: Value) -> (Value, bool) {
+        self.core
+            .scrub_interim(update, "mcp.notifications/progress", self.name())
+    }
+
+    /// What the agent may use. Clients do not ask for what is not listed here.
+    fn offers(&self, tools: Value) -> Value {
+        let mut out = json!({ "tools": tools });
+        for method in &self.config.allow_methods {
+            match method.split('/').next() {
+                Some("resources") => out["resources"] = json!({}),
+                Some("prompts") => out["prompts"] = json!({}),
+                Some("completion") => out["completions"] = json!({}),
+                _ => {}
+            }
+        }
+        out
     }
 
     /// Everything besides `name` and `arguments` in a `tools/call`.
@@ -438,16 +470,21 @@ impl McpServer {
                     allow_functions,
                 }
                 .check(value.as_str().ok_or_else(bad)?)?,
-                Guard::Path { root, access, .. } => {
+                Guard::Path {
+                    root,
+                    access,
+                    directory,
+                    ..
+                } => {
                     let root = self.core.roots.get(root).ok_or_else(bad)?;
                     // Sent as the absolute path that was checked, because the
                     // upstream may resolve a relative one somewhere else.
                     match value {
-                        Value::String(path) => *path = root.inspect(path, *access)?,
+                        Value::String(path) => *path = root.inspect(path, *access, *directory)?,
                         Value::Array(paths) => {
                             for path in paths {
                                 let text = path.as_str().ok_or_else(bad)?;
-                                *path = root.inspect(text, *access)?.into();
+                                *path = root.inspect(text, *access, *directory)?.into();
                             }
                         }
                         _ => return Err(bad()),
@@ -613,6 +650,7 @@ impl McpServer {
             method: method.into(),
             params: params.as_object().cloned().unwrap_or_default(),
             headers: Vec::new(),
+            progress: None,
         };
         let mut body = link.request(forward, &Progress::default()).await?;
         body.remove("result")

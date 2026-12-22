@@ -147,6 +147,8 @@ fn agents_and_operators_use_separate_sockets() {
     assert!(operator(dir, &["brake", "pull", "--reason", "offline"])
         .status
         .success());
+    // An emergency stop needs nothing more than the command itself.
+    assert!(operator(dir, &["brake", "pull"]).status.success());
     let _daemon = enforce(dir, &policy, "HTTP socket");
     assert!(connect(&mcp, "m", &format!("{ADD}\n")).contains("HALTED"));
     let rows = verified(&state);

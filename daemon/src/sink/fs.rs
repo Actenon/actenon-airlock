@@ -149,11 +149,32 @@ impl FsRoot {
         Ok(())
     }
 
-    /// Opens the target without following links, or returns `None` if absent.
-    fn open_target(&self, parts: &[&str], access: Access) -> Result<(Dir, Option<File>)> {
+    fn check_writable(&self, access: Access) -> Result<()> {
         if access == Access::Write && !self.policy.write {
             return Err(denied(format!("root '{}' is read-only", self.policy.name)));
         }
+        Ok(())
+    }
+
+    /// Checks a directory target as strictly as a parent directory. Returns false
+    /// if the target is something else.
+    fn enter(&self, parts: &[&str], access: Access) -> Result<bool> {
+        self.check_writable(access)?;
+        let parent = self.walk(parts)?;
+        let found = parent.symlink_metadata(parts[parts.len() - 1]);
+        if !found.is_ok_and(|meta| meta.is_dir()) {
+            return Ok(false);
+        }
+        // `walk` stops before the last component, so give it one more.
+        let mut inside = parts.to_vec();
+        inside.push("");
+        self.walk(&inside)?;
+        Ok(true)
+    }
+
+    /// Opens the target without following links, or returns `None` if absent.
+    fn open_target(&self, parts: &[&str], access: Access) -> Result<(Dir, Option<File>)> {
+        self.check_writable(access)?;
         let dir = self.walk(parts)?;
         let name = parts[parts.len() - 1];
         let mut options = OpenOptions::new();
@@ -227,10 +248,23 @@ impl FsRoot {
 
     /// Inspects a path that *another program* will open, and returns the absolute
     /// form to send. That program's own open is a race this cannot close.
-    pub fn inspect(&self, path: &str, access: Access) -> Result<String> {
-        let parts = self.components(path)?;
-        self.open_target(&parts, access)?;
-        let full = self.canonical.join(parts.join("/"));
+    pub fn inspect(&self, path: &str, access: Access, directory: bool) -> Result<String> {
+        let path = match path.strip_suffix('/') {
+            Some(shorter) if directory => shorter,
+            _ => path,
+        };
+        let named = Path::new(path);
+        let is_root = path == "." || named == self.policy.path || named == self.canonical;
+        let full = if directory && is_root {
+            self.check_writable(access)?;
+            self.canonical.clone()
+        } else {
+            let parts = self.components(path)?;
+            if !(directory && self.enter(&parts, access)?) {
+                self.open_target(&parts, access)?;
+            }
+            self.canonical.join(parts.join("/"))
+        };
         full.into_os_string()
             .into_string()
             .map_err(|_| denied("root path is not UTF-8"))
@@ -323,7 +357,10 @@ mod tests {
         ] {
             assert!(root.read(path, 100).is_err(), "read {path:?}");
             assert!(root.write(path, b"x").is_err(), "write {path:?}");
-            assert!(root.inspect(path, Access::Write).is_err(), "{path:?}");
+            for directory in [false, true] {
+                let found = root.inspect(path, Access::Write, directory);
+                assert!(found.is_err(), "{path:?} {directory}");
+            }
         }
         assert_eq!(std::fs::read(&secret).unwrap(), b"s");
         assert!(!outside.path().join("absent").exists());
@@ -373,7 +410,10 @@ mod tests {
         let root = root(dir.path());
         for path in ["notes.txt", "docs/pre-commit"] {
             assert!(root.write(path, b"pwned").is_err(), "{path}");
-            assert!(root.inspect(path, Access::Write).is_err(), "{path}");
+            for directory in [false, true] {
+                let found = root.inspect(path, Access::Write, directory);
+                assert!(found.is_err(), "{path} {directory}");
+            }
         }
         assert!(root.read("notes.txt", 100).is_err());
         assert!(!dir.path().join(".git/hooks/pre-commit").exists());
@@ -381,6 +421,68 @@ mod tests {
             std::fs::read(dir.path().join(".git/config")).unwrap(),
             b"original"
         );
+    }
+
+    #[test]
+    fn directories_are_accepted_only_on_request_and_never_through_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        for name in ["src/deep", ".git/hooks", ".github/workflows"] {
+            std::fs::create_dir_all(dir.path().join(name)).unwrap();
+        }
+        std::fs::write(dir.path().join("src/a.txt"), "a").unwrap();
+        symlink(outside.path(), dir.path().join("out")).unwrap();
+        symlink("src", dir.path().join("alias")).unwrap();
+        let root = root(dir.path());
+        let real = dir.path().canonicalize().unwrap();
+        let given = dir.path().display().to_string();
+        let sent = |name: &str| real.join(name).display().to_string();
+        for (path, expected) in [
+            (".".to_string(), real.display().to_string()),
+            (given.clone(), real.display().to_string()),
+            (format!("{given}/"), real.display().to_string()),
+            ("src".into(), sent("src")),
+            ("src/deep/".into(), sent("src/deep")),
+            (format!("{given}/src"), sent("src")),
+            ("src/a.txt".into(), sent("src/a.txt")),
+            ("src/new".into(), sent("src/new")),
+        ] {
+            let found = root.inspect(&path, Access::Read, true);
+            assert_eq!(found.unwrap(), expected, "{path}");
+        }
+        for path in [".", given.as_str(), "src", "src/deep/"] {
+            assert!(root.inspect(path, Access::Read, false).is_err(), "{path}");
+        }
+        for path in [
+            "out",
+            "out/",
+            "alias",
+            "alias/deep",
+            ".git",
+            ".GIT/",
+            ".git/hooks",
+            ".github/workflows",
+            "..",
+            "../",
+            "src/..",
+            "/",
+            "//",
+            "",
+            "/etc",
+            "./src",
+            "src//",
+        ] {
+            assert!(root.inspect(path, Access::Read, true).is_err(), "{path:?}");
+        }
+        let read_only = FsRoot::open(&RootPolicy {
+            write: false,
+            ..root.policy.clone()
+        });
+        let read_only = read_only.unwrap();
+        for path in [".", "src"] {
+            assert!(read_only.inspect(path, Access::Read, true).is_ok());
+            assert!(read_only.inspect(path, Access::Write, true).is_err());
+        }
     }
 
     #[test]

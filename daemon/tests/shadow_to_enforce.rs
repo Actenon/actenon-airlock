@@ -106,7 +106,7 @@ fn shadow_changes_no_byte_and_its_policy_boots() {
         rows.iter()
             .filter(|row| row["action"] == "mcp.tool")
             .count(),
-        10
+        13
     );
     assert_eq!(
         rows.iter()
@@ -291,4 +291,236 @@ async fn shadow_http_modes_relay_and_record() {
     assert_eq!(request["detail"]["path"], "/v1/items");
     assert!(rows.iter().any(|row| row["detail"]["tunnel"] == true));
     policy(&state);
+}
+
+fn initialize() -> String {
+    json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+        "protocolVersion": "2025-11-25", "capabilities": {},
+        "clientInfo": { "name": "t", "version": "1" } } })
+    .to_string()
+}
+
+/// Shadows the mock server from `cwd` and returns the report and the policy file.
+fn shadow(state: &Path, cwd: &Path, lines: &[String]) -> (String, std::path::PathBuf) {
+    let mut command = airlockd(state);
+    command
+        .current_dir(cwd)
+        .args(["shadow", "mcp-stdio", "--name", "demo", "--"])
+        .arg(mock_server());
+    let output = run(&mut command, (lines.join("\n") + "\n").as_bytes());
+    let run = airlockd::shadow::latest_run(state).unwrap();
+    verified(&run);
+    let report = String::from_utf8(output.stderr).unwrap();
+    (report, run.join("airlock.toml"))
+}
+
+/// Replays a session under a policy. Every stdout line has to be JSON-RPC.
+fn enforce(state: &Path, policy: &Path, lines: &[String]) -> Vec<Value> {
+    let mut command = airlockd(state);
+    command.args(["enforce", "--stdio", "demo", "--policy"]);
+    command.arg(policy);
+    let output = run(&mut command, (lines.join("\n") + "\n").as_bytes());
+    let text = String::from_utf8_lossy(&output.stderr);
+    let policy = std::fs::read_to_string(policy).unwrap();
+    assert!(output.status.success(), "{text}\n{policy}");
+    let answers = answers(&output);
+    assert!(
+        answers.iter().all(|answer| answer["jsonrpc"] == "2.0"),
+        "{answers:?}"
+    );
+    answers
+}
+
+/// Found with real servers: ordinary calls were refused by the policy generated
+/// from them, and refused ones shaped it.
+#[test]
+fn what_worked_in_shadow_works_in_enforce_and_nothing_wider() {
+    let dir = tempfile::tempdir().unwrap();
+    // The state directory sits beside the data, so a root one level too high
+    // would reach it and `enforce` would not even start.
+    let state = dir.path().join("state");
+    let data = dir.path().join("data");
+    let repo = data.join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::create_dir(data.join("other")).unwrap();
+    std::fs::write(repo.join("src/a.txt"), "a").unwrap();
+    std::fs::write(data.join("other/b.txt"), "b").unwrap();
+    let at = |path: &Path| path.display().to_string();
+    let method = |id: u32, name: &str| {
+        json!({ "jsonrpc": "2.0", "id": id, "method": name, "params": {} }).to_string()
+    };
+    let session = [
+        initialize(),
+        method(1, "tools/list"),
+        method(2, "resources/list"),
+        // The directory itself, with and without a trailing slash.
+        call(3, "list_files", json!({ "path": at(&data) })),
+        call(4, "list_files", json!({ "path": at(&data) + "/" })),
+        call(
+            5,
+            "read_file",
+            json!({ "path": at(&repo.join("src/a.txt")) }),
+        ),
+        // Relative to a directory in the same call, not to the working directory.
+        call(
+            6,
+            "stage",
+            json!({ "repo_path": at(&repo), "files": ["src/a.txt"] }),
+        ),
+    ];
+    let mut observed = session.to_vec();
+    observed.push(method(7, "prompts/list"));
+    observed.push(call(8, "read_file", json!({ "path": "/etc/hosts" })));
+    observed.push(call(9, "no_such_tool", json!({})));
+    let (report, policy) = shadow(&state, dir.path(), &observed);
+    assert!(report.contains("13 tools advertised"), "{report}");
+    assert!(report.contains("path (failed): /etc/hosts"), "{report}");
+    assert!(
+        report.contains("1 call(s) to 'read_file' failed"),
+        "{report}"
+    );
+
+    let mut replay = session.to_vec();
+    replay.push(call(7, "list_files", json!({ "path": at(dir.path()) })));
+    replay.push(call(8, "list_files", json!({ "path": at(&state) })));
+    replay.push(call(9, "read_file", json!({ "path": "/etc/hosts" })));
+    replay.push(call(
+        10,
+        "read_file",
+        json!({ "path": at(&data.join("other/b.txt")) }),
+    ));
+    // This tool only ever read files, so it gets no directory.
+    replay.push(call(
+        11,
+        "read_file",
+        json!({ "path": at(&repo.join("src")) }),
+    ));
+    replay.push(call(
+        12,
+        "stage",
+        json!({ "repo_path": at(&data), "files": [] }),
+    ));
+    replay.push(method(13, "prompts/list"));
+    let answers = enforce(&state, &policy, &replay);
+    let text = std::fs::read_to_string(&policy).unwrap();
+    for answer in &answers[..7] {
+        assert!(answer["result"].is_object(), "{answer}\n{text}");
+    }
+    let real = repo.canonicalize().unwrap();
+    let staged = answers[6]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(staged.contains(&at(&real.join("src/a.txt"))), "{staged}");
+    let offered = &answers[0]["result"]["capabilities"];
+    assert!(offered["resources"].is_object(), "{offered}");
+    assert!(offered.get("prompts").is_none(), "{offered}");
+    for answer in &answers[7..13] {
+        assert_eq!(answer["error"]["data"]["code"], "PATH_DENIED", "{answer}");
+    }
+    assert_eq!(answers[13]["error"]["code"], -32601);
+    verified(&state);
+}
+
+#[test]
+fn a_relative_path_is_anchored_where_it_was_relative_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, work) = (dir.path().join("state"), dir.path().join("work"));
+    std::fs::create_dir_all(work.join("src")).unwrap();
+    std::fs::write(work.join("src/a.txt"), "a").unwrap();
+    let session = [
+        initialize(),
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#.into(),
+        call(2, "read_file", json!({ "path": "src/a.txt" })),
+        call(3, "list_files", json!({ "path": "." })),
+    ];
+    let (_, policy) = shadow(&state, &work, &session);
+    let answers = enforce(&state, &policy, &session);
+    let real = work.canonicalize().unwrap();
+    for (answer, expected) in answers[2..].iter().zip([real.join("src/a.txt"), real]) {
+        let text = answer["result"]["content"][0]["text"].as_str();
+        let expected = json!({ "path": expected }).to_string();
+        assert!(
+            text.is_some_and(|text| text.contains(&expected)),
+            "{answer}"
+        );
+    }
+}
+
+#[test]
+fn progress_reaches_the_agent_that_asked_and_is_scrubbed() {
+    let dir = tempfile::tempdir().unwrap();
+    let secret = "s3cr3t-value-for-progress-tests";
+    let vault = dir.path().join("vault.json");
+    std::fs::write(&vault, json!({ "TOKEN": secret }).to_string()).unwrap();
+    let private = std::os::unix::fs::PermissionsExt::from_mode(0o600);
+    std::fs::set_permissions(&vault, private).unwrap();
+    let steps = |id: u32, steps: u32, token: Option<Value>| {
+        let mut params = json!({ "name": "count", "arguments": { "steps": steps } });
+        if let Some(token) = token {
+            params["_meta"] = json!({ "progressToken": token });
+        }
+        json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params }).to_string()
+    };
+    let run_with = |name: &str, extra: &str, vault: &str, input: &[String]| {
+        let state = dir.path().join(name);
+        let policy = dir.path().join(format!("{name}.toml"));
+        let server = mock_policy("demo", &[], &[("count", "")]).replace("[[mcp.tool]]", extra);
+        std::fs::write(&policy, format!("version = 1\n{vault}{server}")).unwrap();
+        let mut command = airlockd(&state);
+        command.args(["enforce", "--allow-shared-uid-unsafe", "--stdio", "demo"]);
+        command.arg("--policy").arg(&policy);
+        let output = run(&mut command, (input.join("\n") + "\n").as_bytes());
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(!text.contains(secret), "{text}");
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let rows = verified(&state);
+        (lines, rows)
+    };
+
+    let input = [initialize(), steps(1, 3, Some(json!("mine")))];
+    let (lines, _) = run_with("plain", "[[mcp.tool]]", "", &input);
+    let notes: Vec<&Value> = lines.iter().filter(|line| line["id"].is_null()).collect();
+    assert_eq!(notes.len(), 3, "{lines:?}");
+    for (index, note) in notes.iter().enumerate() {
+        let step = index + 1;
+        // Exactly the protocol's fields, with the agent's own token.
+        let params = json!({ "progressToken": "mine", "progress": step, "total": 3,
+            "message": format!("step {step} ") });
+        let expected = json!({ "jsonrpc": "2.0", "method": "notifications/progress",
+            "params": params });
+        assert_eq!(**note, expected);
+    }
+    assert_eq!(
+        lines.last().unwrap()["id"],
+        1,
+        "progress came after the answer"
+    );
+
+    let input = [
+        initialize(),
+        steps(1, 3, None),
+        steps(2, 3, Some(json!([1]))),
+    ];
+    let (lines, _) = run_with("silent", "[[mcp.tool]]", "", &input);
+    assert_eq!(lines.len(), 3, "nobody asked for progress: {lines:?}");
+
+    let input = [initialize(), steps(1, 1500, Some(json!(7)))];
+    let (lines, _) = run_with("flood", "[[mcp.tool]]", "", &input);
+    assert_eq!(
+        lines.len(),
+        2 + 1000,
+        "a server may not queue without limit"
+    );
+
+    let env = "env = { MOCK_SECRET = \"vault:TOKEN\" }\n[[mcp.tool]]";
+    let vault = format!("[vault]\nfile = {vault:?}\n");
+    let input = [initialize(), steps(1, 5, Some(json!(7)))];
+    let (lines, rows) = run_with("secret", env, &vault, &input);
+    let message = &lines[1]["params"]["message"];
+    assert_eq!(message, "step 1 [REDACTED_BY_AIRLOCK]");
+    // One leak ends the updates for that call, and is on record.
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    let found = matching(&rows, "CREDENTIAL_REFLECTION_ATTEMPT", "vault secret");
+    assert_eq!(found.len(), 1);
 }
