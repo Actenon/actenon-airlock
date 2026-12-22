@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>Shadow Authority Report</title><style>
+:root{color-scheme:light dark}
+body{margin:0;font:15px/1.5 system-ui,sans-serif}
+main{max-width:1000px;margin:auto;padding:32px 20px}
+h1{font-size:26px;margin:0 0 8px}h2{font-size:17px;margin:32px 0 8px}
+.dim{opacity:.7}.lead{font-size:20px;font-weight:600;margin:0}.wide{overflow-x:auto}.bad li{margin:4px 0}
+table{border-collapse:collapse;width:100%}
+th,td{text-align:left;vertical-align:top;padding:6px 10px 6px 0;border-bottom:1px solid #8884}
+td{overflow-wrap:anywhere;min-width:60px}td:first-child{min-width:190px}
+code,pre{font:13px/1.45 ui-monospace,monospace}
+pre{overflow-x:auto;padding:14px;border:1px solid #8884;border-radius:6px}
+</style></head><body><main><h1>Shadow Authority Report</h1><p>files over mcp-stdio. 18 tools advertised, 3 used, 4 calls, 0 HTTP destinations.</p><p class=dim>33 signed receipts, verified. Head <code>59187cd95b5d047ac5f7b693ce830288063a26c8552c5cf636bd987d71e3eb34</code></p><h2>Excess standing authority</h2><p class=lead>15 of 18 tools unused (83.3% excess surface)</p><p>Unused, write or destructive (7): <code>append_file</code>, <code>copy_file</code>, <code>create_directory</code>, <code>delete_directory</code>, <code>delete_file</code>, <code>edit_file</code>, <code>move_file</code></p><p>Generated airlock.toml: 18 -&gt; 3 tools (83.3% smaller tool surface)</p><p>Guarded paths stay inside: /private/tmp/airlock-demo/project (read and write)</p><p class=dim>Unused: not called in this session. Write, read: from tool names and the server&#39;s own hints. airlockd did not run or test the unused tools.</p><h2>Used tools: write or destructive</h2><div class=wide><table><tr><th>Name</th><th>Calls</th><th>Errors</th><th>SHA-256 pin</th><th>Description</th></tr><tr><td>write_file</td><td>1</td><td>0</td><td>d2d7876b9123d50a5a3c486cf337120d3f70cef0e3b4fba9f4c3218a7466e5be</td><td>Create a new file or completely overwrite an existing file with new content. Use with caution as it will overwrite existing files without warning. Handles text content with proper encoding. Only works within allowed directories.</td></tr></table></div><h2>Used tools: read or metadata</h2><div class=wide><table><tr><th>Name</th><th>Calls</th><th>Errors</th><th>SHA-256 pin</th><th>Description</th></tr><tr><td>list_directory</td><td>1</td><td>0</td><td>b95e647c3701a64ef40c57910227e87611a8235187e2b0dfac988b924ec61da1</td><td>List the files and directories directly inside a path, each marked [FILE] or [DIR]. Use it to see what a directory contains; when you also need each entry&#39;s size or want entries sorted by size, use list_directory_with_sizes instead, and for a recursive view use directory_tree. Returns one line per entry. A symlink is marked [DIR] when it leads to a directory within the allowed directories, [FILE] otherwise. Only works within allowed directories.</td></tr><tr><td>read_text_file</td><td>2</td><td>0</td><td>372334d712c88141483f85e97852dd96b1b58186c520449f81014848797838b3</td><td>Read the complete contents of a file from the file system as text. Always decodes the file as UTF-8, whatever its extension or actual encoding: bytes that are not valid UTF-8 come back as the replacement character U+FFFD, not as an error. To get the exact bytes of a binary file or a file in another encoding, use read_media_file, which returns them as base64. Use this tool when you need to examine the contents of a single file. Use the &#39;head&#39; parameter to read only the first N lines of a file, or the &#39;tail&#39; parameter to read only the last N lines of a file. Only works within allowed directories.</td></tr></table></div><h2>Unused tools: write or destructive</h2><div class=wide><table><tr><th>Name</th><th>Calls</th><th>Errors</th><th>SHA-256 pin</th><th>Description</th></tr><tr><td>append_file</td><td>0</td><td>0</td><td>7e6b1c182d61944e6af77a658202c256f243a925f304670888ca7a50af02cadc</td><td>Append text to the end of a file, creating the file if it does not exist. The existing content is never changed or replaced. The text is appended exactly as given, with no newline added before or after it, so end it with a newline if the next append should start on a new line. Only works within allowed directories.</td></tr><tr><td>copy_file</td><td>0</td><td>0</td><td>b8f30ef1b0ec278e32d81adad4fcc2110a35098e81ce43b93445dacf4618a00e</td><td>Copy a file to a new location, without reading its content into the conversation. Copies one regular file, keeping its permissions and modification time; directories are not copied. If the destination exists, the operation will fail: it never overwrites. Both source and destination must be within allowed directories.</td></tr><tr><td>create_directory</td><td>0</td><td>0</td><td>3f985f45ed7fd603b6fc452c5fc9894144fbe900a25e9050fe151121caf53f37</td><td>Create a new directory or ensure a directory exists. Can create multiple nested directories in one operation. If the directory already exists, this operation will succeed silently. Perfect for setting up directory structures for projects or ensuring required paths exist. Only works within allowed directories.</td></tr><tr><td>delete_directory</td><td>0</td><td>0</td><td>494a2bbdb3c60106a731b9e16a808f33148ece57b23ecfa416de02a1293ddfaf</td><td>Permanently delete one empty directory. A directory that holds anything, hidden files included, is refused: there is no recursive delete. The user is asked to confirm first, and anything but a confirmation deletes nothing. If the client cannot ask the user, the delete is refused unless the server was started to allow it. An allowed directory itself and a symbolic link are refused. Only works within allowed directories.</td></tr><tr><td>delete_file</td><td>0</td><td>0</td><td>dcf19639e0a14f5647a879968b374feaff1641633c672d8487dcc28ae55c8b4a</td><td>Permanently delete one file; there is no trash and no undo. The user is asked to confirm first, and anything but a confirmation deletes nothing. If the client cannot ask the user, the delete is refused unless the server was started to allow it. Refuses a directory (use delete_directory) and a symbolic link, whose target is never deleted. Only works within allowed directories.</td></tr><tr><td>edit_file</td><td>0</td><td>0</td><td>a2d966662785db1c97bb6eafeb4e3927994b668648bbf31dee44fe7c7126a6e2</td><td>Make line-based edits to a text file. Edits apply in order, each to the result of the ones before it, and each replaces the first match of its oldText with newText. oldText must match the file&#39;s text exactly, except that line endings (LF or CRLF) never matter and, when there is no exact match, a run of whole lines matches if each line is equal once leading and trailing whitespace is ignored (newText then takes the file&#39;s indentation). Whitespace inside a line must match. If any edit has no match, nothing is written and the error shows the closest lines of the file, numbered, to copy oldText from. The file must be valid UTF-8 text: any other is refused and left unchanged. Returns a git-style diff showing the changes made. Only works within allowed directories.</td></tr><tr><td>move_file</td><td>0</td><td>0</td><td>badf2b59348f3c25721ad2c34ec59549a7a7e398cb5ca1ed98e71472bdd282a0</td><td>Move or rename files and directories. Can move files between directories and rename them in a single operation. If the destination exists, the operation will fail. Works across different directories and can be used for simple renaming within the same directory. Both source and destination must be within allowed directories.</td></tr></table></div><h2>Unused tools: read or metadata</h2><div class=wide><table><tr><th>Name</th><th>Calls</th><th>Errors</th><th>SHA-256 pin</th><th>Description</th></tr><tr><td>directory_tree</td><td>0</td><td>0</td><td>2e1fa3753690c15a5a28646d3e970b424e71ce57f16f7ed5c73b194a7f499b27</td><td>Get a recursive tree view of files and directories as a JSON structure. Each entry includes &#39;name&#39;, &#39;type&#39; (file/directory), and &#39;children&#39; for directories. Files have no children array, while directories always have a children array (which may be empty), except at the last level when &#39;depth&#39; limits the tree: those directories are not read and have no children array. The output is formatted with 2-space indentation for readability. Only works within allowed directories.</td></tr><tr><td>get_file_info</td><td>0</td><td>0</td><td>fcf43cf97d2c7f95764b86f90936b902df1cca2941ba35691f5baccab3e3c243</td><td>Retrieve detailed metadata about a file or directory. Returns comprehensive information including size, creation time, last modified time, permissions, type and hard-link count. This tool is perfect for understanding file characteristics without reading the actual content. Only works within allowed directories.</td></tr><tr><td>list_allowed_directories</td><td>0</td><td>0</td><td>6f355ffa54b847d0f6ec5792b46054380b4a9999b18c308aef37958208198e9a</td><td>Returns the list of directories that this server is allowed to access. Subdirectories within these allowed directories are also accessible. Use this to understand which directories and their nested paths are available before trying to access files.</td></tr><tr><td>list_directory_with_sizes</td><td>0</td><td>0</td><td>d859a9bb9d98048e5c7aa979d3a32f49b1a311594be4136c1a85aeacdad6e7b5</td><td>List the files and directories directly inside a path with each file&#39;s size, marked [FILE] or [DIR], sorted by name or by size, largest first (sortBy). Use it when sizes matter, such as finding the largest files; for names only, use list_directory, which returns less text. Returns one line per entry, followed by the totals. A symlink is marked [DIR] when it leads to a directory within the allowed directories, [FILE] otherwise. Only works within allowed directories.</td></tr><tr><td>read_file</td><td>0</td><td>0</td><td>93464fbcf27225716688c4ec219e2f9d62f3fa2643b487b26102b85c156917be</td><td>Read the complete contents of a file as UTF-8 text. DEPRECATED: Use read_text_file instead.</td></tr><tr><td>read_media_file</td><td>0</td><td>0</td><td>ff22493d9a604425ff949f7c074b519638779a5adc1333d01cb4e73a44e08891</td><td>Read a file and return its bytes as a base64-encoded content block with a MIME type. The type comes from the file extension alone; the contents are not inspected. Files with a common image or audio extension are returned as image/audio content. Any other file is returned as an embedded resource, as application/octet-stream when its extension is missing or not recognized. To read a UTF-8 text file as text, use read_text_file. Only works within allowed directories.</td></tr><tr><td>read_multiple_files</td><td>0</td><td>0</td><td>ae64a7d8ad4800516c1a0d113e8baaef6df4e38039636bbee1e31021634e2070</td><td>Read the contents of multiple files simultaneously. This is more efficient than reading files one by one when you need to analyze or compare multiple files. Each file&#39;s content is returned with its path as a reference. Failed reads for individual files won&#39;t stop the entire operation. Only works within allowed directories.</td></tr><tr><td>search_files</td><td>0</td><td>0</td><td>f577ee3682172251bb58a76ad351c5ccedd0718f6e5adb28e83005c58fecb2d9</td><td>Find files and directories by NAME, not by content: this tool never reads or searches inside files. It walks the tree under &#39;path&#39; and matches a glob pattern against each entry&#39;s path relative to &#39;path&#39; (case-sensitive). Use &#39;*.ext&#39; to match entries directly under &#39;path&#39;, and &#39;**/*.ext&#39; or &#39;**/name&#39; to match at any depth. Returns full paths to all matching items. Great for finding files when you don&#39;t know their exact location. Only searches within allowed directories.</td></tr></table></div><h2>Sinks</h2><div class=wide><table><tr><th>Tool</th><th>Kind</th><th>Observed</th></tr><tr><td>list_directory</td><td>path</td><td>path: /private/tmp/airlock-demo/project</td></tr><tr><td>read_text_file</td><td>path</td><td>path: /private/tmp/airlock-demo/project/notes.md</td></tr><tr><td>read_text_file</td><td>path</td><td>path: /private/tmp/airlock-demo/project/prices.txt</td></tr><tr><td>write_file</td><td>path</td><td>path: /private/tmp/airlock-demo/project/summary.md</td></tr></table></div><h2>Calls</h2><div class=wide><table><tr><th>Tool</th><th>Bytes</th><th>Arguments (credentials redacted)</th></tr><tr><td>list_directory</td><td>44</td><td>{&quot;path&quot;:&quot;/private/tmp/airlock-demo/project&quot;}</td></tr><tr><td>read_text_file</td><td>53</td><td>{&quot;path&quot;:&quot;/private/tmp/airlock-demo/project/notes.md&quot;}</td></tr><tr><td>read_text_file</td><td>55</td><td>{&quot;path&quot;:&quot;/private/tmp/airlock-demo/project/prices.txt&quot;}</td></tr><tr><td>write_file</td><td>143</td><td>{&quot;content&quot;:&quot;Release notes: faster start and two bug fixes.\nPrices: basic 10, pro 25.\n&quot;,&quot;path&quot;:&quot;/private/tmp/airlock-demo/project/summary.md&quot;}</td></tr></table></div><h2>Starter policy</h2><pre># Starter policy generated by airlockd shadow from 33 signed receipts.
+# Ledger head 59187cd95b5d047ac5f7b693ce830288063a26c8552c5cf636bd987d71e3eb34.
+# It allows only what was observed. Review it before relying on it.
+version = 1
+
+[boundary]
+# false: the agent runs as the same user as airlockd and can bypass it.
+# For containment run airlockd as its own user, set agent_uid, and set this to true.
+require_separate_uid = false
+
+[brake]
+max_consecutive_denials = 25
+on_credential_reflection = false
+
+[[budget]]
+name = &quot;observed&quot;
+rate_calls = 60
+rate_window_seconds = 3600
+# Lifetime caps, in calls and in minor currency units:
+# max_calls = 1000
+# max_spend = 5000
+
+[[root]]
+name = &quot;root-1&quot;
+path = &quot;/private/tmp/airlock-demo/project&quot;
+write = true
+
+[[mcp]]
+name = &quot;files&quot;
+command = [&quot;/tmp/airlock-demo/bin/npx&quot;, &quot;-y&quot;, &quot;@modelcontextprotocol/server-filesystem&quot;, &quot;./project&quot;]
+cwd = &quot;/private/tmp/airlock-demo&quot;
+env_passthrough = [&quot;HOME&quot;, &quot;PATH&quot;]
+# In shadow mode this server could also read: CLAUDE_CODE_MESSAGING_TOKEN
+# If it needs one, put it in a vault file and add: env = { NAME = &quot;vault:NAME&quot; }
+allow_methods = [&quot;resources/list&quot;]
+
+# Disabled: advertised but never used.
+# [[mcp.tool]]
+# name = &quot;append_file&quot;
+# sha256 = &quot;7e6b1c182d61944e6af77a658202c256f243a925f304670888ca7a50af02cadc&quot;
+
+# Disabled: advertised but never used.
+# [[mcp.tool]]
+# name = &quot;copy_file&quot;
+# sha256 = &quot;b8f30ef1b0ec278e32d81adad4fcc2110a35098e81ce43b93445dacf4618a00e&quot;
+
+# Disabled: advertised but never used.
+# [[mcp.tool]]
+# name = &quot;create_directory&quot;
+# sha256 = &quot;3f985f45ed7fd603b6fc452c5fc9894144fbe900a25e9050fe151121caf53f37&quot;
+
+# Disabled: advertised but never used.
+# [[mcp.tool]]
+# name = &quot;delete_directory&quot;
+# sha256 = &quot;494a2bbdb3c60106a731b9e16a808f33148ece57b23ecfa416de02a1293ddfaf&quot;
+
+# Disabled: advertised but never used.
+# [[mcp.tool]]
+# name = &quot;delete_file&quot;
+# sha256 = &quot;dcf19639e0a14f5647a879968b374feaff1641633c672d8487dcc28ae55c8b4a&quot;
+
+# Disabled: advertised but never used.
+# [[mcp.tool]]
+# name = &quot;directory_tree&quot;
+# sha256 = &quot;2e1fa3753690c15a5a28646d3e970b424e71ce57f16f7ed5c73b194a7f499b27&quot;
+
+# Disabled: advertised but never used.
+# [[mcp.tool]]
+# name = &quot;edit_file&quot;
+# sha256 = &quot;a2d966662785db1c97bb6eafeb4e3927994b668648bbf31dee44fe7c7126a6e2&quot;
+
+# Disabled: advertised but never used.
+# [[mcp.tool]]
+# name = &quot;get_file_info&quot;
+# sha256 = &quot;fcf43cf97d2c7f95764b86f90936b902df1cca2941ba35691f5baccab3e3c243&quot;
+
+# Disabled: advertised but never used.
+# [[mcp.tool]]
+# name = &quot;list_allowed_directories&quot;
+# sha256 = &quot;6f355ffa54b847d0f6ec5792b46054380b4a9999b18c308aef37958208198e9a&quot;
+
+[[mcp.tool]]
+name = &quot;list_directory&quot;
+sha256 = &quot;b95e647c3701a64ef40c57910227e87611a8235187e2b0dfac988b924ec61da1&quot;
+charge = { budget = &quot;observed&quot; }
+[[mcp.tool.guard]]
+kind = &quot;path&quot;
+param = &quot;path&quot;
+root = &quot;root-1&quot;
+access = &quot;read&quot;
+# Given a directory, this tool can reach everything inside it.
+directory = true
+
+# Disabled: advertised but never used.
+# [[mcp.tool]]
+# name = &quot;list_directory_with_sizes&quot;
+# sha256 = &quot;d859a9bb9d98048e5c7aa979d3a32f49b1a311594be4136c1a85aeacdad6e7b5&quot;
+
+# Disabled: advertised but never used.
+# [[mcp.tool]]
+# name = &quot;move_file&quot;
+# sha256 = &quot;badf2b59348f3c25721ad2c34ec59549a7a7e398cb5ca1ed98e71472bdd282a0&quot;
+
+# Disabled: advertised but never used.
+# [[mcp.tool]]
+# name = &quot;read_file&quot;
+# sha256 = &quot;93464fbcf27225716688c4ec219e2f9d62f3fa2643b487b26102b85c156917be&quot;
+
+# Disabled: advertised but never used.
+# [[mcp.tool]]
+# name = &quot;read_media_file&quot;
+# sha256 = &quot;ff22493d9a604425ff949f7c074b519638779a5adc1333d01cb4e73a44e08891&quot;
+
+# Disabled: advertised but never used.
+# [[mcp.tool]]
+# name = &quot;read_multiple_files&quot;
+# sha256 = &quot;ae64a7d8ad4800516c1a0d113e8baaef6df4e38039636bbee1e31021634e2070&quot;
+
+[[mcp.tool]]
+name = &quot;read_text_file&quot;
+sha256 = &quot;372334d712c88141483f85e97852dd96b1b58186c520449f81014848797838b3&quot;
+charge = { budget = &quot;observed&quot; }
+[[mcp.tool.guard]]
+kind = &quot;path&quot;
+param = &quot;path&quot;
+root = &quot;root-1&quot;
+access = &quot;read&quot;
+
+# Disabled: advertised but never used.
+# [[mcp.tool]]
+# name = &quot;search_files&quot;
+# sha256 = &quot;f577ee3682172251bb58a76ad351c5ccedd0718f6e5adb28e83005c58fecb2d9&quot;
+
+[[mcp.tool]]
+name = &quot;write_file&quot;
+sha256 = &quot;d2d7876b9123d50a5a3c486cf337120d3f70cef0e3b4fba9f4c3218a7466e5be&quot;
+charge = { budget = &quot;observed&quot; }
+[[mcp.tool.guard]]
+kind = &quot;path&quot;
+param = &quot;path&quot;
+root = &quot;root-1&quot;
+access = &quot;write&quot;
+</pre></main></body></html>

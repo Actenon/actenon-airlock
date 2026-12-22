@@ -72,11 +72,21 @@ airlockd budget reconcile 12 --executed false --reason "provider shows no charge
 Receipts use the `actenon-airlock/receipt/v1` format, so the Python package
 verifies them too: `python tests/cross_verify.py target/debug`.
 
+## Release builds
+
+Linux releases use musl and are fully static. They look names up through `/etc/hosts` and
+`/etc/resolv.conf` and ignore `nsswitch.conf`. macOS releases are one file that uses only system
+libraries, and are not notarized by Apple.
+
+To release, set `version` in `Cargo.toml`, merge, and push the tag `airlockd-vVERSION` on `main`.
+[The workflow](../.github/workflows/release-airlockd.yml) publishes only if every platform passes.
+
 ## Tests
 
 ```sh
 cargo test                                  # everything, offline
 cargo test --test redteam_hostile_agent     # the red-team gates
+python3 tests/mutation_check.py             # does each gate notice a missing protection?
 # Linux, on a disposable machine: airlockd and the agent as two real users
 sudo python3 tests/linux_cross_uid.py target/debug --create-users
 ```
