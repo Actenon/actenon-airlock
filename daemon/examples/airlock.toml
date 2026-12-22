@@ -1,0 +1,79 @@
+# A complete example. `airlockd shadow` writes one from real traffic.
+version = 1
+
+[boundary]
+# With true, only `agent_uid` may use the Unix sockets, and airlockd refuses to
+# start under that same UID.
+require_separate_uid = false
+# agent_uid = 1001
+
+[listen]
+http = "127.0.0.1:8790"
+# mcp_socket = "/run/airlockd/mcp.sock"
+
+# [vault]
+# file = "/etc/airlockd/vault.json"    # {"stripe": "sk_live_..."}, mode 0600
+
+[brake]
+max_consecutive_denials = 25
+on_credential_reflection = true
+
+[[budget]]
+name = "payments"
+max_calls = 100
+max_spend = 5000                        # minor units: 50.00
+rate_calls = 10
+rate_window_seconds = 60
+
+[[root]]
+name = "work"
+path = "/tmp"
+write = true
+
+# The program is hashed when the policy loads, so a changed binary refuses to start.
+# [[exec]]
+# name = "git"
+# path = "/usr/bin/git"
+# sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+# subcommands = ["status", "diff", "log"]
+# flags = ["--stat", "--oneline"]
+# cwd_root = "work"
+
+[[http]]
+name = "create-charge"
+method = "POST"
+host = "api.stripe.com"
+path = "/v1/charges"
+# credential = { secret = "stripe" }
+charge = { budget = "payments", cost_field = "amount" }
+max_response_bytes = 1048576
+
+# airlockd's own tools, which check and use the same file descriptor.
+[[mcp]]
+name = "local"
+builtin = true
+[[mcp.tool]]
+name = "fs_read"
+[[mcp.tool]]
+name = "fs_write"
+# [[mcp.tool]]
+# name = "exec"
+
+# A third-party server. The hash pins its name, description and input schema.
+[[mcp]]
+name = "database"
+command = ["/usr/local/bin/db-mcp", "--readonly"]
+env_passthrough = ["PATH"]
+# env = { DB_PASSWORD = "vault:db" }
+# Its own user. Required as soon as there is a [vault].
+# uid = 1002
+# gid = 1002
+[[mcp.tool]]
+name = "query"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+[[mcp.tool.guard]]
+kind = "sql"
+param = "sql"
+dialect = "postgres"
+write_verbs = []
+allow_functions = []
