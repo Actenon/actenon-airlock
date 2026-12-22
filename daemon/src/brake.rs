@@ -10,12 +10,14 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use rustix::io::Errno;
 use rustix::process::{kill_process_group, Pid, Signal};
 use serde_json::{json, Value};
 use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
 
 use crate::canonical::wire_bytes;
+use crate::contain::Cgroup;
 use crate::error::{lock, Error, Result};
 use crate::ledger::{Entry, Event, Ledger};
 use crate::state::{atomic_write, now_rfc3339};
@@ -23,7 +25,11 @@ use crate::state::{atomic_write, now_rfc3339};
 enum Handle {
     /// Aborting drops the future, which closes its sockets.
     Task(AbortHandle),
-    ProcessGroup(Pid),
+    Child {
+        group: Pid,
+        /// Catches descendants that left the process group.
+        leaf: Option<PathBuf>,
+    },
 }
 
 #[derive(Default)]
@@ -35,6 +41,7 @@ struct Registry {
 pub struct Brake {
     path: PathBuf,
     ledger: Arc<Ledger>,
+    cgroup: Option<Cgroup>,
     halted: AtomicBool,
     reason: Mutex<String>,
     registry: Mutex<Registry>,
@@ -43,8 +50,8 @@ pub struct Brake {
     tripwire: u32,
 }
 
-/// Removes the handle when the work ends. Process groups are killed on drop, so
-/// an upstream's descendants never outlive its registration.
+/// Removes the handle when the work ends. Child processes are killed on drop, so
+/// an upstream never outlives its registration.
 pub struct Registration {
     brake: Arc<Brake>,
     id: u64,
@@ -53,28 +60,19 @@ pub struct Registration {
 impl Drop for Registration {
     fn drop(&mut self) {
         let handle = lock(&self.brake.registry).handles.remove(&self.id);
-        if let Some(Handle::ProcessGroup(group)) = handle {
-            let _ = kill_process_group(group, Signal::KILL);
+        if let Some(Handle::Child { group, leaf }) = handle {
+            self.brake.kill(group, leaf, &mut Stopped::default());
         }
     }
 }
 
-fn stop(handles: HashMap<u64, Handle>) -> (u32, u32) {
-    let (mut tasks, mut groups) = (0, 0);
-    for handle in handles.into_values() {
-        match handle {
-            Handle::Task(task) => {
-                task.abort();
-                tasks += 1;
-            }
-            Handle::ProcessGroup(group) => {
-                // ESRCH only means it already exited.
-                let _ = kill_process_group(group, Signal::KILL);
-                groups += 1;
-            }
-        }
-    }
-    (tasks, groups)
+#[derive(Default)]
+struct Stopped {
+    tasks: u32,
+    groups: u32,
+    cgroups: u32,
+    /// Children the kernel would not let airlockd signal.
+    failed: u32,
 }
 
 pub fn halted_error() -> Error {
@@ -85,7 +83,13 @@ pub fn halted_error() -> Error {
 }
 
 impl Brake {
-    pub fn open(state_dir: &Path, ledger: Arc<Ledger>, tripwire: u32) -> Result<Arc<Self>> {
+    /// `cgroup` is `None` where cgroups are unavailable or nothing will be started.
+    pub fn open(
+        state_dir: &Path,
+        ledger: Arc<Ledger>,
+        tripwire: u32,
+        cgroup: Option<Cgroup>,
+    ) -> Result<Arc<Self>> {
         let path = state_dir.join("brake.json");
         let stored = match std::fs::read(&path) {
             Ok(raw) => match serde_json::from_slice::<Value>(&raw) {
@@ -108,6 +112,7 @@ impl Brake {
         let brake = Arc::new(Self {
             path,
             ledger,
+            cgroup,
             halted: AtomicBool::new(stored.is_some()),
             reason: Mutex::new(stored.clone().unwrap_or_default()),
             registry: Mutex::default(),
@@ -118,6 +123,42 @@ impl Brake {
             brake.persist(false, "")?;
         }
         Ok(brake)
+    }
+
+    pub fn cgroup(&self) -> Option<&Cgroup> {
+        self.cgroup.as_ref()
+    }
+
+    fn kill(&self, group: Pid, leaf: Option<PathBuf>, stopped: &mut Stopped) {
+        let enclosed = self
+            .cgroup
+            .as_ref()
+            .zip(leaf)
+            .is_some_and(|(cgroup, leaf)| {
+                let killed = cgroup.kill(&leaf);
+                cgroup.retire(leaf);
+                killed
+            });
+        stopped.cgroups += u32::from(enclosed);
+        // ESRCH only means it already exited. macOS also reports EPERM for that.
+        match kill_process_group(group, Signal::KILL) {
+            Err(Errno::PERM) if cfg!(target_os = "linux") && !enclosed => stopped.failed += 1,
+            _ => stopped.groups += 1,
+        }
+    }
+
+    fn stop(&self, handles: HashMap<u64, Handle>) -> Stopped {
+        let mut stopped = Stopped::default();
+        for handle in handles.into_values() {
+            match handle {
+                Handle::Task(task) => {
+                    task.abort();
+                    stopped.tasks += 1;
+                }
+                Handle::Child { group, leaf } => self.kill(group, leaf, &mut stopped),
+            }
+        }
+        stopped
     }
 
     pub fn is_halted(&self) -> bool {
@@ -148,13 +189,21 @@ impl Brake {
     }
 
     /// `leader` must be the PID of a child started as its own group leader.
-    pub fn register_group(self: &Arc<Self>, leader: u32) -> Result<Registration> {
+    pub fn register_group(
+        self: &Arc<Self>,
+        leader: u32,
+        leaf: Option<PathBuf>,
+    ) -> Result<Registration> {
         let pid = i32::try_from(leader)
             .ok()
             .and_then(Pid::from_raw)
             .ok_or_else(|| Error::new("SPAWN_FAILED", "child has no valid process ID"))?;
-        self.register(Handle::ProcessGroup(pid)).inspect_err(|_| {
-            let _ = kill_process_group(pid, Signal::KILL);
+        let handle = Handle::Child {
+            group: pid,
+            leaf: leaf.clone(),
+        };
+        self.register(handle).inspect_err(|_| {
+            self.kill(pid, leaf, &mut Stopped::default());
         })
     }
 
@@ -201,16 +250,21 @@ impl Brake {
             }
             std::mem::take(&mut registry.handles)
         };
-        let (tasks, groups) = stop(handles);
+        let stopped = self.stop(handles);
         let teardown = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
         *lock(&self.reason) = reason.to_string();
         let persisted = self.persist(true, reason);
-        let detail = json!({
+        let mut detail = json!({
             "source": source,
-            "aborted_requests": tasks,
-            "killed_process_groups": groups,
+            "aborted_requests": stopped.tasks,
+            "killed_process_groups": stopped.groups,
+            "killed_cgroups": stopped.cgroups,
             "teardown_us": teardown,
         });
+        if stopped.failed > 0 {
+            // Never let the receipt claim a kill that did not happen.
+            detail["children_not_killed"] = stopped.failed.into();
+        }
         let receipt = self.ledger.append(
             Entry::new(
                 Event::SafetyBrakeEngaged,
@@ -231,7 +285,11 @@ impl Brake {
     /// Stops everything without halting, for a normal exit: `process::exit` runs
     /// no destructors, so the child processes would otherwise be left behind.
     pub fn stop_all(&self) {
-        stop(std::mem::take(&mut lock(&self.registry).handles));
+        let handles = std::mem::take(&mut lock(&self.registry).handles);
+        self.stop(handles);
+        if let Some(cgroup) = &self.cgroup {
+            cgroup.close();
+        }
     }
 
     pub fn reset(&self, reason: &str) -> Result<Value> {
@@ -285,7 +343,7 @@ mod tests {
     fn open(dir: &Path, tripwire: u32) -> Arc<Brake> {
         let keys = Keys::load_or_create(dir).unwrap();
         let ledger = Ledger::open(dir, keys, Arc::default(), Default::default()).unwrap();
-        Brake::open(dir, Arc::new(ledger), tripwire).unwrap()
+        Brake::open(dir, Arc::new(ledger), tripwire, None).unwrap()
     }
 
     #[tokio::test]

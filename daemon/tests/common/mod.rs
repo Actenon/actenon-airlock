@@ -241,6 +241,8 @@ impl Airlock {
         let connector =
             Connector::new(Arc::new(Shared(net.clone())), Arc::new(Shared(net)), &roots).unwrap();
         let policy = Policy::parse(policy).unwrap_or_else(|error| panic!("{error}\n{policy}"));
+        #[cfg(target_os = "linux")]
+        airlockd::contain::use_launcher(env!("CARGO_BIN_EXE_airlockd"));
         let state = dir.join("state");
         let core = Core::open(policy, &state, connector).unwrap();
         let gateway = Gateway::new(core.clone());

@@ -3,16 +3,15 @@
 use std::collections::BTreeMap;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::Command;
 
 use crate::brake::Brake;
 use crate::canonical::sha256_hex;
+use crate::contain::{launch, Launch};
 use crate::error::{Error, Result};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -37,6 +36,9 @@ pub struct ExecPolicy {
     pub env: BTreeMap<String, String>,
     /// Name of the filesystem root to run in.
     pub cwd_root: Option<String>,
+    /// Run as this user. Required if there is a vault.
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
     #[serde(default = "default_output")]
@@ -237,19 +239,22 @@ impl ExecPolicy {
         self.check_args(args)?;
         let binary = self.binary()?;
         starting();
-        let mut child = Command::new(binary)
-            .args(args)
-            .env_clear()
-            .envs(&self.env)
-            .current_dir(cwd)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0)
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|error| Error::io("cannot start program", error))?;
-        let registration = brake.register_group(child.id().unwrap_or(0))?;
+        let (mut child, registration) = launch(
+            brake,
+            &Launch {
+                program: &binary,
+                args,
+                env: self
+                    .env
+                    .iter()
+                    .map(|(name, value)| (name.into(), value.into()))
+                    .collect(),
+                cwd: Some(cwd),
+                uid: self.uid,
+                gid: self.gid,
+                keep_stdin: false,
+            },
+        )?;
         let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
         let max = self.max_output_bytes;
         let finish = async {
@@ -321,6 +326,8 @@ mod tests {
             value_flags: vec!["-n".into(), "--format".into()],
             env: BTreeMap::new(),
             cwd_root: None,
+            uid: None,
+            gid: None,
             timeout_ms: 5000,
             max_output_bytes: 1000,
         }

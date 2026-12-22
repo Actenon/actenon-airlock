@@ -78,9 +78,21 @@ descriptions, and any stdio MCP server airlockd starts.
 
 **Stdio upstreams are a TCB hazard.** A stdio MCP server started by airlockd
 inherits airlockd's UID unless the policy sets `uid`/`gid` for it, and could then
-read the vault. In Tier 2, run airlockd with the privilege to change UID and set
-`uid`/`gid` for every stdio upstream, or run upstreams as separate HTTP services.
-airlockd warns when a vault is configured and an upstream shares its UID.
+read the vault. So can a program run by the built-in `exec` tool.
+
+**If a vault is configured, `enforce` refuses to start** while any stdio upstream or
+`[[exec]]` program would run under airlockd's UID or root. The refusal is a signed
+`DENY` receipt with code `SHARED_UID_VAULT`. Set `uid` and `gid` for each of them, or
+run upstreams as separate HTTP services. `--allow-shared-uid-unsafe` overrides this
+for development. It exists only on the command line, and the `DAEMON_STARTED` receipt
+records it together with the names of the children that can read the vault.
+
+Changing UID needs root, or `CAP_SETUID`, `CAP_SETGID` and `CAP_KILL`. On Linux a
+child under another UID loses all of airlockd's capabilities and groups before it
+starts; otherwise it could use `CAP_SETUID` to become airlockd again. `vault.fd` must
+be a pipe, because children inherit the descriptor and could reread a file.
+
+Without a vault, a same-UID child is allowed, and can still read the signing key.
 
 ## 3. Request pipeline
 
@@ -141,7 +153,7 @@ Each row is a gate in `tests/redteam_hostile_agent.rs`, run in CI.
 | 9 | Uncertain outcome drained by retries | Timeouts, brake pulls and disconnects after dispatch keep the reservation, and an agent that hangs up does not cancel the accounting; a connection that failed before any byte was sent is refunded; rows left `RESERVED` by a crash become `UNCERTAIN` at start | Needs operator reconciliation, by design |
 | 10 | Credential reflection | Scrub of raw, Base64/Base64url (all three alignments), hex, URL and JSON-escaped forms; compressed responses refused | A cooperating upstream can use an encoding we do not know: encryption, reversal, or splitting across fields |
 | 11 | SQL CTE and stacked queries | AST allowlist, function **allowlist**, comments refused | Views, triggers, or allowlisted function names redefined in the database. airlockd inspects the SQL argument of a tool; it does not connect to the database. Use a read-only role too |
-| 12 | Runaway agent, log tamper | Brake cancels sockets and `SIGKILL`s process groups, persists `HALTED`; `verify-log` names the broken sequence | A child that calls `setsid` leaves its group (see below) |
+| 12 | Runaway agent, log tamper | Brake cancels sockets and `SIGKILL`s process groups, persists `HALTED`; `verify-log` names the broken sequence | Without a delegated cgroup, a child that calls `setsid` escapes (see Child processes) |
 
 ### Things a naive version of these controls would miss
 
@@ -157,11 +169,6 @@ Each row is a gate in `tests/redteam_hostile_agent.rs`, run in CI.
 
 ### Known gaps
 
-- **Same-UID stdio upstreams** can read the vault unless the policy sets `uid`.
-  airlockd warns at start; it does not refuse.
-- **airlockd killed with `SIGKILL`** cannot kill its children. They see their
-  standard input close, which a hostile server can ignore. Run airlockd under a
-  supervisor that kills the whole cgroup or container.
 - **Agent hang-up over HTTP** does not cancel the upstream call. It runs to its
   timeout, because cancelling could hide an effect that already happened.
 - **Permitted server requests** (`allow_server_requests`) reach the agent only over
@@ -171,6 +178,28 @@ Each row is a gate in `tests/redteam_hostile_agent.rs`, run in CI.
 - **Shadow mode** cannot search compressed HTTP bodies or `CONNECT` tunnels for
   credentials, and says so in the log. Its credential detection is pattern
   matching and misses unknown formats.
+
+### Child processes
+
+| | Linux, delegated cgroup v2 | Linux, no delegation | macOS |
+| --- | --- | --- | --- |
+| Brake kills the upstream | yes | yes | yes |
+| Brake kills a descendant that called `setsid` | yes, `cgroup.kill` | **no** | **no** |
+| `SIGKILL` of airlockd kills the upstream | yes, `PR_SET_PDEATHSIG` | yes | **no** |
+| `SIGKILL` of airlockd kills the upstream's descendants | at the next start | **no** | **no** |
+
+- airlockd uses its own cgroup if it may write to it, as under systemd with
+  `Delegate=yes`, and the kernel is 5.14 or later. Otherwise it prints `NO CGROUP` and
+  the reason. The `DAEMON_STARTED` receipt says `child_containment: "cgroup"` or
+  `"process-group"`. If a cgroup was available at start and a child cannot be moved
+  into it, the child is not started.
+- A cgroup holds a child only if the child has its own UID. One that shares airlockd's
+  UID owns the same cgroup files and can move itself out.
+- The kernel clears the parent-death signal when a program is set-user-ID,
+  set-group-ID or has file capabilities, so such an upstream survives airlockd.
+- On Linux airlockd refuses to start a child that it would not be allowed to kill. If
+  a kill fails anyway, the brake receipt says `children_not_killed`.
+- Shadow mode does none of this. It leaves the wrapped program as it found it.
 
 ## 6. Explicit non-goals
 
@@ -189,7 +218,27 @@ Each row is a gate in `tests/redteam_hostile_agent.rs`, run in CI.
 | Topic | Linux | macOS |
 | --- | --- | --- |
 | Peer credentials | `SO_PEERCRED`: UID and PID | `getpeereid`: UID and GID |
-| Killing an upstream | `SIGKILL` to the process group. A child that calls `setsid` escapes; use a container or cgroup | Same, with no cgroup equivalent |
-| `fsync` | Reaches stable storage subject to the device | Plain `fsync` does **not** flush the drive cache. A power cut can lose the newest receipts. The Python journal has the same property |
+| Killing an upstream | `cgroup.kill` where delegated, and `SIGKILL` to the process group | `SIGKILL` to the process group only |
+| Flushing receipts and brake state | `fsync` | `F_FULLFSYNC`, because plain `fsync` stops at the drive's cache. See below |
 | Network isolation for the agent | netns, container or nftables by UID | `pf` by user, or a VM/container |
 | File systems | Usually case-sensitive | Usually case-insensitive; the denylist handles both |
+
+### The cost of `F_FULLFSYNC`
+
+Measured on one Apple silicon laptop, release build, one airlockd, medians:
+
+| | `fsync` | `F_FULLFSYNC` |
+| --- | --- | --- |
+| Refusal while halted | 0.3 to 0.6 ms | 4.0 to 4.8 ms |
+| Allowed call (two receipts) | 0.6 to 1.2 ms | 8.0 to 9.0 ms |
+| Reply to `brake pull` (the kill comes first) | 0.4 to 1.0 ms | 11.2 to 11.9 ms |
+
+**On macOS the refusal time depends on what else uses the drive.** A full flush by any
+process delays all writes to the volume. With the rest of the red-team suite flushing
+at the same time (debug build), the median refusal took 18 to 26 ms, and it took 12 to
+21 ms even when airlockd did not flush at all. The calls were still refused. Gate 12 therefore runs
+while no other gate does.
+
+The budget database uses SQLite's `synchronous = FULL`, which is plain `fsync` on
+macOS. A power cut there can lose the newest reservations although their receipts
+survive.

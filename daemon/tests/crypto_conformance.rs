@@ -3,7 +3,17 @@
 
 mod common;
 
-use actenon_verifier_sdk::{Ed25519Verifier, SignatureSpec, SignatureVerifier};
+/// Copied unchanged from `Actenon/sdk-rust`; see `tests/sdk_rust/README.md`.
+#[allow(dead_code, clippy::all)]
+#[path = "sdk_rust/errors.rs"]
+mod errors;
+#[allow(dead_code, clippy::all)]
+#[path = "sdk_rust/signers.rs"]
+mod signers;
+#[allow(dead_code, clippy::all)]
+#[path = "sdk_rust/types.rs"]
+mod types;
+
 use airlockd::canonical::{canonicalize_bytes, sha256_hex};
 use airlockd::ledger::{Entry, Event, Ledger};
 use airlockd::state::{load_public_key, Keys};
@@ -11,6 +21,8 @@ use airlockd::strict_json;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use serde_json::{json, Value};
+use signers::{Ed25519Verifier, SignatureVerifier};
+use types::SignatureSpec;
 
 fn fixture(name: &str) -> Vec<Value> {
     let path = format!("{}/tests/fixtures/{name}.json", env!("CARGO_MANIFEST_DIR"));

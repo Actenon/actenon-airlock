@@ -65,6 +65,7 @@ name = "database"
 command = ["/usr/local/bin/db-mcp", "--readonly"]
 env_passthrough = ["PATH"]
 # env = { DB_PASSWORD = "vault:db" }
+# Its own user. Required as soon as there is a [vault].
 # uid = 1002
 # gid = 1002
 [[mcp.tool]]

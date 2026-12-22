@@ -17,6 +17,7 @@ pub mod admin;
 pub mod brake;
 pub mod budget;
 pub mod canonical;
+pub mod contain;
 pub mod core;
 pub mod egress;
 pub mod error;

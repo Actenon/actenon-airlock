@@ -138,7 +138,7 @@ pub fn send(state_dir: &Path, request: &Value) -> Result<Value> {
     context.insert("mode".into(), "offline-admin".into());
     let keys = Keys::load_or_create(&state_dir)?;
     let ledger = Arc::new(Ledger::open(&state_dir, keys, Arc::default(), context)?);
-    let brake = Brake::open(&state_dir, ledger.clone(), 0)?;
+    let brake = Brake::open(&state_dir, ledger.clone(), 0, None)?;
     let budgets = Budgets::open(&state_dir.join("budgets.sqlite3"))?;
     command(&brake, &budgets, &ledger, request)
 }

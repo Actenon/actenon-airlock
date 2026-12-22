@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
+#[cfg(target_os = "linux")]
+use airlockd::contain::{become_program, LAUNCHER_ARG};
 use airlockd::core::Core;
 use airlockd::error::{Error, Result};
 use airlockd::ledger::verify_log;
@@ -67,6 +69,9 @@ enum Command {
         /// Load everything, report problems and exit.
         #[arg(long)]
         check: bool,
+        /// Development only: let child processes run as a user that can read the vault.
+        #[arg(long)]
+        allow_shared_uid_unsafe: bool,
     },
     /// Bridge stdio to a running airlockd's MCP socket.
     Connect {
@@ -182,6 +187,13 @@ impl State {
 }
 
 fn main() -> ExitCode {
+    #[cfg(target_os = "linux")]
+    {
+        let mut args = std::env::args_os().skip(1);
+        if args.next().is_some_and(|arg| arg == LAUNCHER_ARG) {
+            return become_program(args);
+        }
+    }
     match run(Cli::parse()) {
         Ok(code) => code,
         Err(error) => {
@@ -208,8 +220,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
             state,
             stdio,
             check,
+            allow_shared_uid_unsafe,
         } => {
-            let policy = Policy::load(&policy)?;
+            let mut policy = Policy::load(&policy)?;
+            policy.allow_shared_uid_unsafe = allow_shared_uid_unsafe;
             let runtime = runtime()?;
             let code = runtime.block_on(enforce(policy, &state.dir()?, stdio, check))?;
             // A pending read of stdin would otherwise block the runtime's shutdown.
@@ -409,17 +423,15 @@ async fn enforce(
              read its keys or stop it. Set boundary.require_separate_uid for containment."
         );
     }
-    if !core.vault.is_empty() {
-        let own = effective_uid();
-        for server in &core.policy.servers {
-            if !server.command.is_empty() && server.uid.unwrap_or(own) == own {
-                eprintln!(
-                    "airlockd: WARNING: MCP server '{}' runs as airlockd's own user and could \
-                     read the vault. Set uid and gid for it.",
-                    server.name
-                );
+    if core.policy.allow_shared_uid_unsafe {
+        eprintln!(
+            "airlockd: UNSAFE: --allow-shared-uid-unsafe is set, and recorded in the log. Able \
+             to read the vault: {}.",
+            match core.policy.vault_readers(effective_uid()) {
+                readers if readers.is_empty() => "nothing in this policy".into(),
+                readers => readers.join(", "),
             }
-        }
+        );
     }
     if core.brake.is_halted() {
         eprintln!("airlockd: HALTED. Every call is refused until `airlockd brake reset`.");

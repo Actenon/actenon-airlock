@@ -37,6 +37,19 @@ The first token is in `<state-dir>/session-token`; `airlockd session` mints more
 For several agents, or an agent under another user, set `listen.mcp_socket` and
 give each agent `airlockd connect --socket PATH --server NAME` as its MCP command.
 
+If the policy has a vault, everything airlockd starts must have its own `uid`, or
+`enforce` refuses to start. As a systemd service:
+
+```ini
+[Service]
+User=airlockd
+AmbientCapabilities=CAP_SETUID CAP_SETGID CAP_KILL
+Delegate=yes
+ExecStart=/usr/local/bin/airlockd enforce --policy /etc/airlockd/airlock.toml --state-dir /var/lib/airlockd
+```
+
+`Delegate=yes` lets the brake kill processes that detach themselves with `setsid`.
+
 ## Stop
 
 ```sh
@@ -62,5 +75,7 @@ verifies them too: `python tests/cross_verify.py target/debug`.
 
 ```sh
 cargo test                                  # everything, offline
-cargo test --test redteam_hostile_agent     # the twelve gates
+cargo test --test redteam_hostile_agent     # the red-team gates
+# Linux, on a disposable machine: airlockd and the agent as two real users
+sudo python3 tests/linux_cross_uid.py target/debug --create-users
 ```

@@ -2,7 +2,8 @@
 //!
 //! Besides ordinary tools it has hostile ones, which the red-team suite uses.
 //! Options: `--log FILE` records every line received, `--pid FILE` records the
-//! process ID and that of a grandchild, `--stateless` speaks only MCP 2026-07-28.
+//! process ID and that of a grandchild, `--stateless` speaks only MCP 2026-07-28,
+//! `--linger` ignores the end of its input, as a hostile server would.
 
 use std::io::{BufRead, Write};
 use std::sync::{Arc, Mutex};
@@ -181,5 +182,8 @@ fn main() {
             _ => refuse(-32601, "Method not found"),
         };
         send(&out, reply);
+    }
+    while args.iter().any(|arg| arg == "--linger") {
+        std::thread::park();
     }
 }

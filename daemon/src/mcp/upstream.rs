@@ -1,7 +1,7 @@
 //! Connections to MCP servers. Every JSON-RPC ID sent upstream is minted here.
 
-use std::collections::HashMap;
-use std::process::Stdio;
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -10,11 +10,12 @@ use http::header::{ACCEPT, CONTENT_TYPE, HOST};
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::process::{Child, ChildStdin};
 use tokio::sync::oneshot;
 
 use crate::brake::Registration;
 use crate::canonical::wire_bytes;
+use crate::contain::{launch, Launch};
 use crate::core::{Core, Progress};
 use crate::egress::{credential_header, exchange, host_header};
 use crate::error::{lock, Error, Result};
@@ -185,39 +186,31 @@ impl StdioLink {
         let Some((program, args)) = config.command.split_first() else {
             crate::fail!("INVALID_POLICY", "mcp '{}' has no command", config.name);
         };
-        let mut command = Command::new(program);
-        command
-            .args(args)
-            .env_clear()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0)
-            .kill_on_drop(true);
+        let mut env = BTreeMap::new();
         for name in &config.env_passthrough {
             if let Some(value) = std::env::var_os(name) {
-                command.env(name, value);
+                env.insert(name.into(), value);
             }
         }
         for (name, value) in &config.env {
-            match value.strip_prefix("vault:") {
-                Some(secret) => command.env(name, core.vault.get(secret)?),
-                None => command.env(name, value),
+            let value = match value.strip_prefix("vault:") {
+                Some(secret) => core.vault.get(secret)?,
+                None => value,
             };
+            env.insert(name.into(), value.into());
         }
-        if let Some(cwd) = &config.cwd {
-            command.current_dir(cwd);
-        }
-        if let Some(gid) = config.gid {
-            command.gid(gid);
-        }
-        if let Some(uid) = config.uid {
-            command.uid(uid);
-        }
-        let mut child = command
-            .spawn()
-            .map_err(|error| Error::io(&format!("cannot start {program}"), error))?;
-        let registration = core.brake.register_group(child.id().unwrap_or(0))?;
+        let (mut child, registration) = launch(
+            &core.brake,
+            &Launch {
+                program: Path::new(program),
+                args,
+                env,
+                cwd: config.cwd.as_deref(),
+                uid: config.uid,
+                gid: config.gid,
+                keep_stdin: true,
+            },
+        )?;
         let missing = || Error::new("SPAWN_FAILED", "child has no standard streams");
         let stdin = child.stdin.take().ok_or_else(missing)?;
         let stdout = child.stdout.take().ok_or_else(missing)?;

@@ -50,6 +50,9 @@ pub struct Policy {
     /// SHA-256 of the policy text, signed into every receipt.
     #[serde(skip)]
     pub digest: String,
+    /// `--allow-shared-uid-unsafe`. A policy file cannot set it.
+    #[serde(skip)]
+    pub allow_shared_uid_unsafe: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -287,6 +290,27 @@ impl Policy {
         policy.digest = sha256_hex(text.as_bytes());
         policy.validate()?;
         Ok(policy)
+    }
+
+    /// Everything this policy starts as a user that can read the vault: airlockd's
+    /// own, or root. Empty if there is no vault.
+    pub fn vault_readers(&self, own: u32) -> Vec<String> {
+        if self.vault.is_none() {
+            return Vec::new();
+        }
+        let reads = |uid: Option<u32>| uid.is_none_or(|uid| uid == own || uid == 0);
+        let servers = self.servers.iter().filter(|s| !s.command.is_empty());
+        let servers = servers.filter(|s| reads(s.uid)).map(|s| ("mcp", &s.name));
+        let execs = self.execs.iter().filter(|e| reads(e.uid));
+        servers
+            .chain(execs.map(|e| ("exec", &e.name)))
+            .map(|(kind, name)| format!("{kind} '{name}'"))
+            .collect()
+    }
+
+    /// Whether anything in this policy starts a process.
+    pub fn starts_children(&self) -> bool {
+        !self.execs.is_empty() || self.servers.iter().any(|s| !s.command.is_empty())
     }
 
     fn validate(&self) -> Result<()> {

@@ -53,8 +53,18 @@ pub fn unix_now() -> i64 {
     time::OffsetDateTime::now_utc().unix_timestamp()
 }
 
-/// Plain `fsync`, matching the Python journal. See the threat model for macOS.
+/// Flushes to stable storage. On macOS `fsync` stops at the drive's own cache, which
+/// a power cut empties, so `F_FULLFSYNC` is used there.
 pub fn fsync(file: &File) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use rustix::io::Errno;
+        match rustix::fs::fcntl_fullfsync(file) {
+            // Some network file systems lack it. `fsync` is the most they offer.
+            Err(Errno::NOTSUP | Errno::NOTTY | Errno::INVAL) => {}
+            other => return other.map_err(Into::into),
+        }
+    }
     rustix::fs::fsync(file).map_err(Into::into)
 }
 

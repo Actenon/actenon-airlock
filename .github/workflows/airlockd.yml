@@ -1,7 +1,7 @@
 name: airlockd CI
 on:
   push:
-    branches: [main, "feat/**"]
+    branches: [main]
     paths: ["daemon/**", "src/actenon_airlock/state.py", ".github/workflows/airlockd.yml"]
   pull_request:
     paths: ["daemon/**", "src/actenon_airlock/state.py", ".github/workflows/airlockd.yml"]
@@ -15,6 +15,8 @@ defaults:
 env:
   CARGO_TERM_COLOR: always
   RUST_VERSION: "1.100.1"
+  CARGO_AUDIT_VERSION: "0.23.0"
+  CARGO_DENY_VERSION: "0.22.3"
 jobs:
   gates:
     name: Gates (${{ matrix.os }})
@@ -47,7 +49,30 @@ jobs:
         run: |
           python -m pip install ..
           python tests/cross_verify.py target/debug
+      - name: Two real users, a delegated cgroup and SIGKILL
+        if: runner.os == 'Linux'
+        run: sudo python3 tests/linux_cross_uid.py target/debug --create-users
       - name: Release binary
         run: |
           cargo build --release --locked
           ls -l target/release/airlockd
+  dependencies:
+    name: Dependencies (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain and audit tools
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+          cargo install --locked "cargo-audit@$CARGO_AUDIT_VERSION" "cargo-deny@$CARGO_DENY_VERSION"
+      # Unmaintained, unsound and yanked crates count as failures too.
+      - run: cargo audit --deny warnings
+      - run: cargo deny --locked check

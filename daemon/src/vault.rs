@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::os::unix::fs::FileTypeExt;
 use std::path::PathBuf;
 
 use serde_json::Value;
@@ -31,6 +32,12 @@ impl Vault {
             (Some(path), _) => crate::state::read_private(path, MAX_VAULT_BYTES as u64)?,
             (None, Some(fd)) => {
                 let path = PathBuf::from(format!("/dev/fd/{fd}"));
+                // Child processes inherit this descriptor. A pipe is empty once read;
+                // a file could be rewound and read again by any of them.
+                let pipe = std::fs::metadata(&path).is_ok_and(|m| m.file_type().is_fifo());
+                if !pipe {
+                    crate::fail!("INVALID_VAULT", "vault.fd must be the read end of a pipe");
+                }
                 Zeroizing::new(
                     std::fs::read(path).map_err(|error| Error::io("vault descriptor", error))?,
                 )

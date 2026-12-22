@@ -11,6 +11,7 @@ use serde_json::{json, Map, Value};
 
 use crate::brake::Brake;
 use crate::budget::{Budgets, Limits, Outcome};
+use crate::contain::Cgroup;
 use crate::error::{Error, Result};
 use crate::ledger::{Entry, Event, Ledger};
 use crate::net::Connector;
@@ -137,11 +138,53 @@ impl Core {
         let keys = Keys::load_or_create(&state_dir)?;
         let ledger = Arc::new(Ledger::open(&state_dir, keys, scrubber.clone(), context)?);
         let tripwire = policy.brake.max_consecutive_denials;
-        let brake = Brake::open(&state_dir, ledger.clone(), tripwire)?;
+        let cgroup = policy.starts_children().then(|| Cgroup::open(&state_dir));
+        let cgroup = match cgroup {
+            Some(Ok(cgroup)) => Some(cgroup),
+            Some(Err(why)) => {
+                if cfg!(target_os = "linux") {
+                    eprintln!(
+                        "airlockd: NO CGROUP ({why}). A child process that calls setsid can \
+                         survive the brake. Run airlockd with a delegated cgroup, for example \
+                         systemd's Delegate=yes."
+                    );
+                }
+                None
+            }
+            None => None,
+        };
+        let containment = if cgroup.is_some() {
+            "cgroup"
+        } else {
+            "process-group"
+        };
+        let brake = Brake::open(&state_dir, ledger.clone(), tripwire, cgroup)?;
+        let vault_readers = policy.vault_readers(uid);
+        if !vault_readers.is_empty() && !policy.allow_shared_uid_unsafe {
+            let error = Error::new(
+                "SHARED_UID_VAULT",
+                format!(
+                    "{} would run as a user that can read the vault; give it its own uid, or \
+                     pass --allow-shared-uid-unsafe for development",
+                    vault_readers.join(", ")
+                ),
+            );
+            ledger.append(
+                Entry::new(Event::Deny, "startup", "airlock.start", "*")
+                    .reason(error.to_string())
+                    .detail(json!({ "vault_readers": vault_readers, "uid": uid })),
+            )?;
+            return Err(error);
+        }
         let budgets = Budgets::open(&state_dir.join("budgets.sqlite3"))?;
         ledger.append(
-            Entry::new(Event::DaemonStarted, "startup", "airlock.start", "*")
-                .detail(json!({ "halted": brake.is_halted(), "uid": uid })),
+            Entry::new(Event::DaemonStarted, "startup", "airlock.start", "*").detail(json!({
+                "halted": brake.is_halted(),
+                "uid": uid,
+                "child_containment": containment,
+                "allow_shared_uid_unsafe": policy.allow_shared_uid_unsafe,
+                "vault_readers": vault_readers,
+            })),
         )?;
         Ok(Arc::new(Self {
             policy,
