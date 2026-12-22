@@ -1166,7 +1166,7 @@ h1{font-size:26px;margin:0 0 8px}h2{font-size:17px;margin:32px 0 8px}
 .dim{opacity:.7}.lead{font-size:20px;font-weight:600;margin:0}.wide{overflow-x:auto}.bad li{margin:4px 0}
 table{border-collapse:collapse;width:100%}
 th,td{text-align:left;vertical-align:top;padding:6px 10px 6px 0;border-bottom:1px solid #8884}
-td{overflow-wrap:anywhere;min-width:60px}
+td{overflow-wrap:anywhere;min-width:60px}td:first-child{min-width:190px}
 code,pre{font:13px/1.45 ui-monospace,monospace}
 pre{overflow-x:auto;padding:14px;border:1px solid #8884;border-radius:6px}
 </style></head><body><main>"#;
