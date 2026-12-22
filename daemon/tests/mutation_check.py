@@ -68,7 +68,8 @@ MUTATIONS = [
      [("src/sink/sql.rs", 'if verb != "SELECT" && !self.write_verbs.contains(verb) {',
        "if false {")]),
     ("gate_12", "child processes are not killed",
-     [("src/brake.rs", "let _ = kill_process_group(group, Signal::KILL);", "let _ = group;")]),
+     [("src/brake.rs", "match kill_process_group(group, Signal::KILL) {",
+       "match Some((group, Signal::KILL)).map(|_| ()).ok_or(Errno::PERM) {")]),
     ("gate_12", "requests in flight are not aborted",
      [("src/brake.rs", "task.abort();", "let _ = &task;")]),
     ("gate_12", "the halt is not saved",
@@ -82,6 +83,9 @@ MUTATIONS = [
 def main():
     source = pathlib.Path(__file__).resolve().parents[1]
     chosen = [m for m in MUTATIONS if not sys.argv[1:] or m[0] in sys.argv[1:]]
+    for gate, what, edits in MUTATIONS:
+        for name, code, _ in edits:
+            assert code in (source / name).read_text(), f"{gate}: {what}: not found in {name}"
     missed = []
     with tempfile.TemporaryDirectory(prefix="airlockd-mutation-") as temporary:
         copy = pathlib.Path(temporary) / "daemon"
@@ -91,7 +95,6 @@ def main():
         for gate, what, edits in chosen:
             for name, code, replacement in edits:
                 text = (copy / name).read_text()
-                assert code in text, f"{gate}: {what}: the code is no longer in {name}"
                 (copy / name).write_text(text.replace(code, replacement))
             result = subprocess.run([*build, gate], cwd=copy, capture_output=True, text=True,
                                     timeout=300)
