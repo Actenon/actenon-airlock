@@ -20,8 +20,10 @@ grep "$TARGET" SHA256SUMS.txt | shasum -a 256 -c - &&   # without shasum: sha256
   sudo mkdir -p /usr/local/bin && sudo install "airlockd-$VERSION-$TARGET/airlockd" /usr/local/bin/
 ```
 
-If `airlockd-v0.1.0` is not on the [releases page](https://github.com/Actenon/actenon-airlock/releases)
-yet, or to build it yourself (Rust 1.100 or later and a C compiler):
+The macOS binary is not notarized by Apple yet, so install it with `curl` as shown rather than a browser
+download, which triggers macOS Gatekeeper quarantine.
+
+To build it yourself instead (Rust 1.100 or later and a C compiler):
 
 ```sh
 git clone https://github.com/Actenon/actenon-airlock.git && cd actenon-airlock/daemon
